@@ -575,6 +575,18 @@ export default class Settings extends View {
             }, cx)),
         ),
       )
+      .child(
+        this.row(
+          t,
+          "Open code files in Neovim",
+          "Open clicked text and code files in a Neovim split (Shift-click for a new tab). Off uses your system default app.",
+          this.toggle(t, "st-file-links", this.person.file_links !== "system", (_e, cx) =>
+            this.change((p) => {
+              if (p.file_links === "system") delete p.file_links;
+              else p.file_links = "system";
+            }, cx)),
+        ),
+      )
       .child(div().h(18))
       .child(this.heading(t, "Agent cursors"))
       .child((() => {

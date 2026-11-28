@@ -130,6 +130,36 @@ fn unix_agent_argv(sh: String, cmd: Vec<String>, login: bool) -> Vec<String> {
     run
 }
 
+/// Runs `cmd` through the user's shell (so Homebrew PATH and LSPs load) and replaces the shell
+/// via `exec` so quitting the editor closes the pane or tab cleanly.
+fn unix_exec_argv(sh: String, cmd: Vec<String>, login: bool) -> Vec<String> {
+    let name = std::path::Path::new(&sh).file_name().and_then(|s| s.to_str());
+    if !matches!(name, Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")) {
+        let mut run = vec!["/bin/sh".into(), "-c".into(), "exec \"$@\"".into(), sh];
+        run.extend(cmd);
+        return run;
+    }
+    let script = if name == Some("fish") { "exec $argv[2..]" } else { "exec \"$@\"" };
+    let mut run = vec![sh.clone(), if login { "-lic" } else { "-ic" }.into(), script.into(), sh];
+    run.extend(cmd);
+    run
+}
+
+fn editor_argv(path: &std::path::Path, line: Option<u32>, col: Option<u32>) -> Vec<String> {
+    let mut cmd = vec!["nvim".into()];
+    match (line, col) {
+        (Some(l), Some(c)) => cmd.push(format!("+call cursor({l},{c})")),
+        (Some(l), None) => cmd.push(format!("+{l}")),
+        _ => {}
+    }
+    cmd.push("--".into());
+    cmd.push(path.to_string_lossy().into_owned());
+    if cfg!(windows) {
+        return cmd;
+    }
+    unix_exec_argv(shell(), cmd, cfg!(target_os = "macos"))
+}
+
 fn launch_failure(record: &Value, output: &str) -> Option<String> {
     let code = record["exit_code"].as_i64().filter(|c| *c != 0)?;
     let elapsed = record["finished_ms"].as_u64()?.checked_sub(record["created_ms"].as_u64()?)?;
@@ -1521,6 +1551,9 @@ impl AppWindow {
                     };
                     this.run_as("browser.markdown", args, true, window, cx);
                 }
+                TerminalEvent::OpenInEditor { path, line, col, new_tab } => {
+                    this.open_in_editor(block.trim_end_matches(SWAP), path, *line, *col, *new_tab, window, cx);
+                }
                 TerminalEvent::TitleChanged => this.publish(cx),
                 TerminalEvent::ScrollChanged => {
                     mods::panes_scrolled();
@@ -2754,6 +2787,57 @@ impl AppWindow {
         let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
         self.model.split(&target, axis, &new, &addr);
         Ok(json!({ "pane": new, "terminal": addr }))
+    }
+
+    /// Opens a clicked local text/code file in Neovim: split right beside `pane` by default,
+    /// or a new tab when `new_tab` is true (Shift+Cmd-click). Quitting Neovim closes the pane/tab.
+    #[allow(clippy::too_many_arguments)]
+    fn open_in_editor(
+        &mut self,
+        pane: &str,
+        path: &std::path::Path,
+        line: Option<u32>,
+        col: Option<u32>,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let space = self.model.space_of(pane).or_else(|| self.model.active_space()).map(|s| s.id.clone());
+        let is_remote = space.as_deref().and_then(|id| self.machine_of(id)).is_some()
+            || self.model.address_of(pane).is_some_and(|a| a.contains('/'));
+        if is_remote {
+            crate::links::open(&crate::links::Target::File { path: path.to_path_buf(), line, col });
+            return;
+        }
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().into_owned());
+        let argv = editor_argv(path, line, col);
+        let result = if !new_tab && self.model.tab_of(pane).is_some() {
+            self.split(Some(pane.to_owned()), Axis::Row, Some(argv), folder, window)
+        } else {
+            let Some(space) = space else {
+                crate::links::open(&crate::links::Target::File { path: path.to_path_buf(), line, col });
+                return;
+            };
+            let folder_str = folder.unwrap_or_else(|| self.folder_for(&space));
+            let (ctx, new_pane) = (self.model.fresh_id_on("tb", None), self.model.fresh_id_on("p", None));
+            let size = self.initial_size(&Tab::new(&ctx, "", &new_pane, "").root, &new_pane, window);
+            let title = path.file_name().and_then(|s| s.to_str()).unwrap_or("nvim");
+            self.spawn(Some(argv), folder_str, false, &space, &ctx, None, size, window).map(|(addr, _)| {
+                self.add_new_tab(&space, Tab::new(&ctx, title, &new_pane, &addr), true);
+                json!({ "space": space, "tab": ctx, "terminal": addr })
+            })
+        };
+        match result {
+            Ok(_) => {
+                self.focused_pane = None;
+                self.sync(window, cx);
+                self.flush_documents(false, window, cx);
+            }
+            Err(error) => {
+                let spec = json!({ "kind": "toast", "notification": { "title": "Cannot open file in Neovim", "body": error, "level": "error" } });
+                self.open_overlay(mods::new_overlay_id(), spec, window, cx);
+            }
+        }
     }
 
     /// A mod as a pane beside the target (a viewer next to the shell).
@@ -7739,6 +7823,20 @@ export default class SystemToast extends View {
         assert!(!super::adoptable(&record("finished"), "sp1", Some("tb1"), None));
         assert!(!super::adoptable(&record("live"), "sp2", Some("tb1"), None));
         assert!(!super::adoptable(&record("live"), "sp1", Some("tb2"), None));
+    }
+
+    #[test]
+    fn editor_argv_passes_line_col_and_exec_wrapper() {
+        let zsh = super::unix_exec_argv("/bin/zsh".into(), vec!["nvim".into(), "+49".into(), "--".into(), "/tmp/a.py".into()], true);
+        assert_eq!(zsh, vec!["/bin/zsh", "-lic", "exec \"$@\"", "/bin/zsh", "nvim", "+49", "--", "/tmp/a.py"]);
+        let fish = super::unix_exec_argv("/opt/homebrew/bin/fish".into(), vec!["nvim".into(), "--".into(), "/tmp/a.py".into()], true);
+        assert_eq!(fish, vec!["/opt/homebrew/bin/fish", "-lic", "exec $argv[2..]", "/opt/homebrew/bin/fish", "nvim", "--", "/tmp/a.py"]);
+        let with_col = super::editor_argv(std::path::Path::new("/tmp/-weird.rs"), Some(42), Some(7));
+        assert!(with_col.ends_with(&["nvim".into(), "+call cursor(42,7)".into(), "--".into(), "/tmp/-weird.rs".into()]));
+        let with_line = super::editor_argv(std::path::Path::new("/tmp/a.py"), Some(49), None);
+        assert!(with_line.ends_with(&["nvim".into(), "+49".into(), "--".into(), "/tmp/a.py".into()]));
+        let plain = super::editor_argv(std::path::Path::new("/tmp/a.py"), None, None);
+        assert!(plain.ends_with(&["nvim".into(), "--".into(), "/tmp/a.py".into()]));
     }
 
 

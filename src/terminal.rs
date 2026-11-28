@@ -73,6 +73,8 @@ pub enum TerminalEvent {
     Browse { url: String, beside: bool },
     /// A local Markdown file link clicked with the link key: opens in the native Markdown viewer.
     BrowseMarkdown { path: PathBuf, beside: bool },
+    /// A local text/code file link clicked with the link key: opens in Neovim (split right by default; Shift for a new tab).
+    OpenInEditor { path: PathBuf, line: Option<u32>, col: Option<u32>, new_tab: bool },
     TitleChanged,
     SelectionChanged,
     /// History scroll position changed enough for mods that watch `panes().scroll`.
@@ -1148,7 +1150,7 @@ impl TerminalView {
             // In lines joined back together only a file that exists proves the join right.
             if let Some(range) = links::find(text, at)
                 && let Some(link) = links::resolve(&text[range.clone()], self.cwd.as_deref())
-                && (!joined || matches!(link, links::Target::File(_)))
+                && (!joined || matches!(link, links::Target::File { .. }))
             {
                 target = Some(LinkTarget::External(link));
                 return Some(range);
@@ -2567,8 +2569,11 @@ impl Render for TerminalView {
                         LinkTarget::External(links::Target::Url(url)) if (url.starts_with("http://") || url.starts_with("https://")) && crate::browser::opens_links() => {
                             cx.emit(TerminalEvent::Browse { url, beside: ev.modifiers.shift })
                         }
-                        LinkTarget::External(links::Target::File(path)) if crate::browser::markdown::is_markdown_path(&path) => {
+                        LinkTarget::External(links::Target::File { path, .. }) if crate::browser::markdown::is_markdown_path(&path) => {
                             cx.emit(TerminalEvent::BrowseMarkdown { path, beside: ev.modifiers.shift })
+                        }
+                        LinkTarget::External(links::Target::File { path, line, col }) if crate::browser::opens_files_in_nvim() && links::is_editable_text_file(&path) => {
+                            cx.emit(TerminalEvent::OpenInEditor { path, line, col, new_tab: ev.modifiers.shift })
                         }
                         LinkTarget::External(target) => links::open(&target),
                         LinkTarget::Terminal(address) => cx.emit(TerminalEvent::Peek(address)),

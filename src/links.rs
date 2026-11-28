@@ -69,7 +69,7 @@ pub fn terminal_address<'a>(word: &str, source: &str, live: impl IntoIterator<It
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Url(String),
-    File(PathBuf),
+    File { path: PathBuf, line: Option<u32>, col: Option<u32> },
 }
 
 /// What a link opens. File paths count only when they exist here; relative
@@ -80,8 +80,8 @@ pub fn resolve(link: &str, cwd: Option<&Path>) -> Option<Target> {
     });
     if scheme {
         // Windows can't open a file URL whose path is percent-encoded, the way programs write them.
-        if let Some(path) = file_url_path(link).filter(|p| p.exists()) {
-            return Some(Target::File(path));
+        if let Some((path, line, col)) = file_url_path(link).filter(|(p, _, _)| p.exists()) {
+            return Some(Target::File { path, line, col });
         }
         return Some(Target::Url(link.to_owned()));
     }
@@ -102,28 +102,61 @@ pub fn resolve(link: &str, cwd: Option<&Path>) -> Option<Target> {
     let full = if expanded.is_absolute() { expanded } else { cwd?.join(expanded) };
     // Windows ignores a trailing period when checking whether a path exists.
     if !(cfg!(windows) && full.extension().is_some_and(|ext| ext.is_empty())) && full.exists() {
-        return Some(Target::File(full));
+        return Some(Target::File { path: full, line: None, col: None });
     }
-    // The period ending a sentence, or `:42` / `:42:7` naming a place in the file.
+    // The period ending a sentence, `#L42` / `#L42-L50`, or `:42` / `:42:7` naming a place in the file.
     let mut bare = full.to_str()?.strip_suffix('.').unwrap_or(full.to_str()?);
+    if let Some((head, frag)) = bare.rsplit_once('#')
+        && Path::new(head).exists()
+    {
+        let (line, col) = parse_fragment_location(frag);
+        return Some(Target::File { path: PathBuf::from(head), line, col });
+    }
+    let mut nums = Vec::new();
     for _ in 0..2 {
         match bare.rsplit_once(':') {
-            Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => bare = head,
+            Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                nums.push(n.parse::<u32>().ok().filter(|&v| v > 0));
+                bare = head;
+            }
             _ => break,
         }
     }
-    Path::new(bare).exists().then(|| Target::File(PathBuf::from(bare)))
+    let (line, col) = match nums.as_slice() {
+        [line] => (*line, None),
+        [col, line] => (*line, *col),
+        _ => (None, None),
+    };
+    Path::new(bare).exists().then(|| Target::File { path: PathBuf::from(bare), line, col })
 }
 
-/// The path a `file:` URL names on this computer, percent-decoded.
-fn file_url_path(link: &str) -> Option<PathBuf> {
+/// Parses `#L42`, `#L42-L50`, `#L42C7`, `#L42:7`, `#42`, or `#42:7` into 1-based `(line, col)`.
+fn parse_fragment_location(frag: &str) -> (Option<u32>, Option<u32>) {
+    let start = frag.split('-').next().unwrap_or(frag);
+    let rest = start.strip_prefix(['L', 'l']).unwrap_or(start);
+    let (line_str, col_str) = if let Some((l, c)) = rest.split_once(['C', 'c', ':']) {
+        (l, Some(c))
+    } else {
+        (rest, None)
+    };
+    let parse_pos = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok().filter(|&v| v > 0)).flatten();
+    let Some(line) = parse_pos(line_str) else {
+        return (None, None);
+    };
+    let col = col_str.and_then(parse_pos);
+    (Some(line), col)
+}
+
+/// The path a `file:` URL names on this computer, percent-decoded, plus any `#L...` line/col.
+fn file_url_path(link: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
     let rest = link.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     // Another host's file, or no path.
     if !rest.starts_with('/') {
         return None;
     }
-    let rest = rest.split(['?', '#']).next()?;
+    let (before_frag, frag) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
+    let rest = before_frag.split('?').next()?;
     let mut bytes = Vec::with_capacity(rest.len());
     let mut i = 0;
     while i < rest.len() {
@@ -136,18 +169,56 @@ fn file_url_path(link: &str) -> Option<PathBuf> {
         }
     }
     let path = String::from_utf8(bytes).ok()?;
+    let (line, col) = frag.map(parse_fragment_location).unwrap_or((None, None));
     // `/C:/Users/...` names `C:\Users\...`.
     if cfg!(windows) && path.as_bytes().get(2) == Some(&b':') && path.as_bytes()[1].is_ascii_alphabetic() {
-        return Some(PathBuf::from(path[1..].replace('/', "\\")));
+        return Some((PathBuf::from(path[1..].replace('/', "\\")), line, col));
     }
-    Some(PathBuf::from(path))
+    Some((PathBuf::from(path), line, col))
+}
+
+/// Whether `path` is a local regular text/code file suited for a terminal editor (Neovim),
+/// as opposed to a directory, media file, archive, document, or binary.
+pub fn is_editable_text_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            // Raster images & design files
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "heic" | "heif" | "bmp" | "ico" | "icns" | "tiff" | "tif" | "psd" | "raw" | "cr2" | "nef" | "dng"
+            // Audio & video
+            | "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "mp3" | "wav" | "m4a" | "flac" | "ogg" | "aac" | "aiff"
+            // Archives & installers
+            | "zip" | "tar" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "dmg" | "pkg" | "iso" | "deb" | "rpm" | "apk" | "ipa" | "jar" | "war" | "whl"
+            // Documents, databases, fonts, 3D, compiled binaries
+            | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pages" | "numbers" | "key"
+            | "exe" | "dll" | "so" | "dylib" | "o" | "a" | "wasm" | "pyc" | "class"
+            | "sqlite" | "sqlite3" | "db" | "ttf" | "otf" | "woff" | "woff2" | "eot" | "blend" | "fbx" | "glb"
+        ) {
+            return false;
+        }
+    }
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    match file.read(&mut buf) {
+        Ok(n) => !buf[..n].contains(&0),
+        Err(_) => false,
+    }
 }
 
 /// Hands the target to the system's default handler.
 pub fn open(target: &Target) {
     let arg = match target {
         Target::Url(u) => std::ffi::OsStr::new(u),
-        Target::File(p) => p.as_os_str(),
+        Target::File { path, .. } => path.as_os_str(),
     };
     open_system(arg);
 }
@@ -313,7 +384,7 @@ mod tests {
             assert_eq!(&text[range.clone()], url);
             // winver.exe exists on Windows, where it opens as the file.
             let expected = match url.strip_prefix("file:///") {
-                Some(path) if cfg!(windows) => Target::File(path.replace('/', "\\").into()),
+                Some(path) if cfg!(windows) => Target::File { path: path.replace('/', "\\").into(), line: None, col: None },
                 _ => Target::Url(url.into()),
             };
             assert_eq!(resolve(&text[range], None), Some(expected));
@@ -387,14 +458,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("herdr-links-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/main.rs"), "").unwrap();
-        let file = Target::File(dir.join("src/main.rs"));
-        assert_eq!(resolve("src/main.rs", Some(&dir)), Some(file.clone()));
-        assert_eq!(resolve("src/main.rs:42:7", Some(&dir)), Some(file.clone()));
-        assert_eq!(resolve("src/main.rs.", Some(&dir)), Some(file.clone()));
-        assert_eq!(resolve("src/.", Some(&dir)), Some(Target::File(dir.join("src/."))));
-        assert_eq!(resolve("src/..", Some(&dir)), Some(Target::File(dir.join("src/.."))));
-        assert_eq!(resolve("$PWD/src/main.rs", Some(&dir)), Some(file.clone()));
-        assert_eq!(resolve(dir.join("src/main.rs").to_str().unwrap(), None), Some(file));
+        let file = |line, col| Target::File { path: dir.join("src/main.rs"), line, col };
+        assert_eq!(resolve("src/main.rs", Some(&dir)), Some(file(None, None)));
+        assert_eq!(resolve("src/main.rs:42", Some(&dir)), Some(file(Some(42), None)));
+        assert_eq!(resolve("src/main.rs:42:7", Some(&dir)), Some(file(Some(42), Some(7))));
+        assert_eq!(resolve("src/main.rs#L42-L50", Some(&dir)), Some(file(Some(42), None)));
+        assert_eq!(resolve("src/main.rs.", Some(&dir)), Some(file(None, None)));
+        assert_eq!(resolve("src/.", Some(&dir)), Some(Target::File { path: dir.join("src/."), line: None, col: None }));
+        assert_eq!(resolve("src/..", Some(&dir)), Some(Target::File { path: dir.join("src/.."), line: None, col: None }));
+        assert_eq!(resolve("$PWD/src/main.rs", Some(&dir)), Some(file(None, None)));
+        assert_eq!(resolve(dir.join("src/main.rs").to_str().unwrap(), None), Some(file(None, None)));
         assert_eq!(resolve("src/gone.rs", Some(&dir)), None);
         assert_eq!(resolve("src/main.rs", None), None);
         assert_eq!(resolve("https://a.com/x", None), Some(Target::Url("https://a.com/x".into())));
@@ -402,7 +475,7 @@ mod tests {
         {
             let dotted = dir.join("src/main.rs.");
             std::fs::write(&dotted, "").unwrap();
-            assert_eq!(resolve("src/main.rs.", Some(&dir)), Some(Target::File(dotted)));
+            assert_eq!(resolve("src/main.rs.", Some(&dir)), Some(Target::File { path: dotted, line: None, col: None }));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -420,13 +493,42 @@ mod tests {
             .map(|b| if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
             .collect();
         let root = if cfg!(windows) { "/" } else { "" };
-        let file = Some(Target::File(path.clone()));
-        assert_eq!(resolve(&format!("file://{root}{encoded}"), None), file);
-        assert_eq!(resolve(&format!("file://localhost{root}{encoded}"), None), file);
-        assert_eq!(resolve(&format!("file://{root}{}", slashed.replace('#', "%23")), None), file);
+        let file = |line, col| Some(Target::File { path: path.clone(), line, col });
+        assert_eq!(resolve(&format!("file://{root}{encoded}"), None), file(None, None));
+        assert_eq!(resolve(&format!("file://localhost{root}{encoded}"), None), file(None, None));
+        assert_eq!(resolve(&format!("file://{root}{}", slashed.replace('#', "%23")), None), file(None, None));
+        assert_eq!(resolve(&format!("file://{root}{encoded}#L49-L53"), None), file(Some(49), None));
+        assert_eq!(resolve(&format!("file://{root}{encoded}#L49"), None), file(Some(49), None));
+        assert_eq!(resolve(&format!("file://{root}{encoded}#L49C7"), None), file(Some(49), Some(7)));
+        assert_eq!(resolve(&format!("file://{root}{encoded}#49:7"), None), file(Some(49), Some(7)));
+        assert_eq!(resolve(&format!("file://{root}{encoded}#top"), None), file(None, None));
         for url in [format!("file://{root}{encoded}.gone"), format!("file://{root}{encoded}%ZZ"), format!("file://box{root}{encoded}")] {
             assert_eq!(resolve(&url, None), Some(Target::Url(url.clone())), "{url}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editable_text_file_excludes_dirs_media_and_binaries() {
+        let dir = std::env::temp_dir().join(format!("herdr-editable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let py = dir.join("script.py");
+        let empty = dir.join("Makefile");
+        let bin = dir.join("blob");
+        let png = dir.join("shot.png");
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&py, "print('hi')\n").unwrap();
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&bin, b"\x7fELF\x00binary").unwrap();
+        std::fs::write(&png, b"fake png bytes").unwrap();
+        std::fs::write(&pdf, b"%PDF-1.7\n").unwrap();
+        assert!(is_editable_text_file(&py));
+        assert!(is_editable_text_file(&empty));
+        assert!(!is_editable_text_file(&dir));
+        assert!(!is_editable_text_file(&bin));
+        assert!(!is_editable_text_file(&png));
+        assert!(!is_editable_text_file(&pdf));
+        assert!(!is_editable_text_file(&dir.join("missing.rs")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

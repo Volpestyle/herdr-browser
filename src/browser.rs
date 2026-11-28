@@ -79,6 +79,15 @@ pub fn opens_links() -> bool {
         .is_some_and(|v| v["links"] == "system")
 }
 
+/// Whether clicked local text/code file links open in Neovim inside Herdr:
+/// settings.json `file_links: "system"` sends them to the system default app.
+pub fn opens_files_in_nvim() -> bool {
+    !std::fs::read_to_string(crate::settings::path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|v| v["file_links"] == "system")
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum BrowserEvent {
     MetaChanged,
