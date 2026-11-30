@@ -198,6 +198,165 @@ fn download_url(url: &str) -> bool {
     }
     url != "about:blank" && web_url(url)
 }
+const BLOCKED_EXTERNAL_SCHEMES: &[&str] = &[
+    "http",
+    "https",
+    "about",
+    "blob",
+    "data",
+    "javascript",
+    "vbscript",
+    "chrome",
+    "chrome-extension",
+    "devtools",
+    "view-source",
+    "filesystem",
+    "ws",
+    "wss",
+    "ftp",
+    "ftps",
+    "file",
+    "smb",
+    "afp",
+    "nfs",
+    "cifs",
+    "search-ms",
+    "ms-msdt",
+    "shell",
+    "ssh",
+    "sftp",
+    "telnet",
+    "rlogin",
+    "vnc",
+    "rdp",
+];
+fn external_protocol_scheme(url: &str) -> Option<String> {
+    if url.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if BLOCKED_EXTERNAL_SCHEMES.contains(&scheme.as_str()) {
+        return None;
+    }
+    Some(scheme)
+}
+fn same_origin(a: &str, b: &str) -> bool {
+    let Ok(a) = url::Url::parse(a) else { return false };
+    let Ok(b) = url::Url::parse(b) else { return false };
+    let oa = a.origin();
+    oa.is_tuple() && oa == b.origin()
+}
+fn frame_may_prompt_external(browser: Option<&Browser>, frame: Option<&Frame>, gesture: i32) -> bool {
+    let Some(frame) = frame else { return true };
+    if frame.is_main() != 0 || gesture != 0 {
+        return true;
+    }
+    let main = page_url(browser);
+    let frame_url = CefString::from(&frame.url()).to_string();
+    if same_origin(&main, &frame_url) {
+        return true;
+    }
+    if frame_url.is_empty() || frame_url == "about:blank" || frame_url == "about:srcdoc" {
+        return frame.parent().is_some_and(|parent| {
+            parent.is_main() != 0
+                || same_origin(&main, &CefString::from(&parent.url()).to_string())
+        });
+    }
+    false
+}
+unsafe fn nsurl_for(url: &str) -> Option<Retained<AnyObject>> {
+    let parsed = url::Url::parse(url).ok()?;
+    let s = NSString::from_str(parsed.as_str());
+    let raw: *mut AnyObject = unsafe { msg_send![class!(NSURL), URLWithString: &*s] };
+    unsafe { Retained::retain(raw) }
+}
+fn external_protocol_app(url: &str) -> Option<String> {
+    external_protocol_scheme(url)?;
+    autoreleasepool(|_| unsafe {
+        let target = nsurl_for(url)?;
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace.is_null() {
+            return None;
+        }
+        let app_url: *mut AnyObject = msg_send![workspace, URLForApplicationToOpenURL: &*target];
+        if app_url.is_null() {
+            return None;
+        }
+        let app_path: *mut NSString = msg_send![app_url, path];
+        if app_path.is_null() {
+            return None;
+        }
+        let path_str = (*app_path).to_string();
+        if path_str.is_empty() {
+            return None;
+        }
+        let main_bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+        let self_id = if !main_bundle.is_null() {
+            let id: *mut NSString = msg_send![main_bundle, bundleIdentifier];
+            (!id.is_null()).then(|| (*id).to_string())
+        } else {
+            None
+        };
+        let target_bundle: *mut AnyObject = msg_send![class!(NSBundle), bundleWithURL: app_url];
+        if !target_bundle.is_null() {
+            let target_id: *mut NSString = msg_send![target_bundle, bundleIdentifier];
+            if !target_id.is_null() && self_id.as_deref() == Some((*target_id).to_string().as_str()) {
+                return None;
+            }
+        }
+        let fm: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
+        let display: *mut NSString = if !fm.is_null() {
+            msg_send![fm, displayNameAtPath: app_path]
+        } else {
+            std::ptr::null_mut()
+        };
+        let raw_name = if !display.is_null() {
+            (*display).to_string()
+        } else {
+            std::path::Path::new(&path_str)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let name = raw_name.strip_suffix(".app").unwrap_or(&raw_name).trim().to_owned();
+        (!name.is_empty()).then_some(name)
+    })
+}
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if external_protocol_scheme(url).is_none() {
+        return Err("Blocked external protocol URL.".into());
+    }
+    autoreleasepool(|_| unsafe {
+        let target = nsurl_for(url).ok_or_else(|| "Invalid external URL.".to_owned())?;
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace.is_null() {
+            return Err("macOS workspace unavailable.".into());
+        }
+        let ok: bool = msg_send![workspace, openURL: &*target];
+        if ok {
+            Ok(())
+        } else {
+            Err("Could not open the requested application.".into())
+        }
+    })
+}
+fn prompt_external_protocol(tx: &Tx, browser: Option<&Browser>, frame: Option<&Frame>, url: &str, gesture: i32) {
+    let Some(scheme) = external_protocol_scheme(url) else { return };
+    if !frame_may_prompt_external(browser, frame, gesture) {
+        return;
+    }
+    let Some(app) = external_protocol_app(url) else { return };
+    let origin = super::url_label(&page_url(browser));
+    let origin = if origin == "Browser" { String::new() } else { origin };
+    let _ = tx.try_send(Event::ExternalProtocol(super::ExternalProtocol {
+        url: url.to_owned(),
+        scheme,
+        app,
+        origin,
+    }));
+}
 wrap_display_handler! {
     struct Display { tx: Tx }
     impl DisplayHandler {
@@ -251,20 +410,32 @@ wrap_request_handler! {
             }));
             1
         }
-        fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _gesture: i32, _redirect: i32) -> i32 {
+        fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, gesture: i32, _redirect: i32) -> i32 {
             let Some(url) = request.map(|r| CefString::from(&r.url()).to_string()) else { return 0 };
-            if frame.is_some_and(|f| f.is_main() != 0) {
-                return (!web_url(&url)) as i32;
+            let is_main = frame.as_deref().is_some_and(|f| f.is_main() != 0);
+            let allowed = if is_main { web_url(&url) } else { subframe_url(&url) };
+            if !allowed {
+                if let Some(tx) = &self.tx {
+                    prompt_external_protocol(tx, browser.as_deref(), frame.as_deref(), &url, gesture);
+                }
+                return 1;
             }
-            (!subframe_url(&url)) as i32
+            0
         }
         // Cmd-click and middle-click ask for a new tab here, not as a popup;
         // left alone, Chromium has no tab strip to put it in and drops it.
-        fn on_open_urlfrom_tab(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, url: Option<&CefString>, disposition: WindowOpenDisposition, _gesture: i32) -> i32 {
+        fn on_open_urlfrom_tab(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>, disposition: WindowOpenDisposition, gesture: i32) -> i32 {
             let Some(tx) = &self.tx else { return 0 };
             let url = url.map(CefString::to_string).unwrap_or_default();
+            if !web_url(&url) {
+                if external_protocol_scheme(&url).is_some() {
+                    prompt_external_protocol(tx, browser.as_deref(), frame.as_deref(), &url, gesture);
+                    return 1;
+                }
+                return 0;
+            }
             let new_tab = matches!(disposition, WindowOpenDisposition::NEW_BACKGROUND_TAB | WindowOpenDisposition::NEW_FOREGROUND_TAB | WindowOpenDisposition::NEW_WINDOW);
-            if !new_tab || !web_url(&url) { return 0; }
+            if !new_tab { return 0; }
             let _ = tx.try_send(Event::Open(url));
             1
         }
@@ -308,7 +479,7 @@ wrap_life_span_handler! {
             closed_itself(&self.browser, &self.tx, browser);
             1
         }
-        fn on_before_popup(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _id: i32, url: Option<&CefString>, _name: Option<&CefString>, disposition: WindowOpenDisposition, _gesture: i32, _features: Option<&PopupFeatures>, _window: Option<&mut WindowInfo>, client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra: Option<&mut Option<DictionaryValue>>, _no_js: Option<&mut i32>) -> i32 {
+        fn on_before_popup(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _id: i32, url: Option<&CefString>, _name: Option<&CefString>, disposition: WindowOpenDisposition, gesture: i32, _features: Option<&PopupFeatures>, _window: Option<&mut WindowInfo>, client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra: Option<&mut Option<DictionaryValue>>, _no_js: Option<&mut i32>) -> i32 {
             let url = url.map(CefString::to_string).unwrap_or_default();
             // A scripted window.open popup (OAuth sign-in) needs a real window
             // that keeps window.opener; cancelling it makes the page report
@@ -317,7 +488,11 @@ wrap_life_span_handler! {
                 if let Some(client) = client { *client = Some(PopupClient::new(self.ask)); }
                 return 0;
             }
-            if web_url(&url) { let _ = self.tx.try_send(Event::Open(url)); }
+            if web_url(&url) {
+                let _ = self.tx.try_send(Event::Open(url));
+            } else if external_protocol_scheme(&url).is_some() {
+                prompt_external_protocol(&self.tx, browser.as_deref(), frame.as_deref(), &url, gesture);
+            }
             1
         }
     }
@@ -2614,10 +2789,11 @@ mod tests {
         AGENT_COLORS, AGENT_CURSOR, CUTE_AGENT_CURSOR, CURSOR_SIZE, CursorPrefs, CursorStyle,
         DEFAULT_AGENT_CURSOR_IDLE_SECS, MAX_AGENT_CURSOR_IDLE_SECS, NEUTRAL_CURSOR_COLOR,
         agent_badge_svg, agent_color, agent_highlight_svg, agent_ripple_svg, badge_origin,
-        ctrl_cmd_shortcut, ctrl_shortcut, download_url, local_toast_cutouts,
-        normalize_cursor_label, parse_cursor_prefs, parse_scroll_updates, point_in_cutouts,
-        record_cursor_svg_for_prefs, resolve_cursor_appearance, resolve_pointer_position,
-        scrolled_badge_origin, scrolled_pointer_position, shortcut, subframe_url,
+        ctrl_cmd_shortcut, ctrl_shortcut, download_url, external_protocol_app,
+        external_protocol_scheme, local_toast_cutouts, normalize_cursor_label, parse_cursor_prefs,
+        parse_scroll_updates, point_in_cutouts, record_cursor_svg_for_prefs,
+        resolve_cursor_appearance, resolve_pointer_position, same_origin, scrolled_badge_origin,
+        scrolled_pointer_position, shortcut, subframe_url,
     };
     #[test]
     fn local_toast_cutouts_punches_only_intersecting_toast_rects() {
@@ -2649,6 +2825,44 @@ mod tests {
         assert!(!subframe_url("ssh://evil.example"));
         assert!(!subframe_url("vscode://file/etc/passwd"));
         assert!(!subframe_url("blob:file:///etc/passwd"));
+    }
+    #[test]
+    fn external_protocol_scheme_allows_app_links_and_blocks_dangerous_schemes() {
+        assert_eq!(external_protocol_scheme("slack://open?team=T123").as_deref(), Some("slack"));
+        assert_eq!(external_protocol_scheme("SLACK://open").as_deref(), Some("slack"));
+        assert_eq!(external_protocol_scheme("mailto:user@example.com").as_deref(), Some("mailto"));
+        assert_eq!(external_protocol_scheme("zoommtg://zoom.us/join").as_deref(), Some("zoommtg"));
+        assert_eq!(external_protocol_scheme("figma://file/abc").as_deref(), Some("figma"));
+        for blocked in [
+            "http://example.com",
+            "https://example.com",
+            "about:blank",
+            "blob:https://example.com/1",
+            "data:text/html,hi",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "smb://host/share",
+            "ssh://evil.example",
+            "ftp://example.com/file",
+            "slack://open\r\n",
+            "not a url",
+        ] {
+            assert_eq!(external_protocol_scheme(blocked), None, "{blocked}");
+        }
+    }
+    #[test]
+    fn same_origin_matches_web_origins_and_rejects_opaque_or_cross_origin() {
+        assert!(same_origin("https://vibes.slack.com/a", "https://vibes.slack.com/b"));
+        assert!(!same_origin("https://vibes.slack.com/a", "https://evil.example/b"));
+        assert!(!same_origin("https://vibes.slack.com/a", "http://vibes.slack.com/a"));
+        assert!(!same_origin("about:blank", "about:blank"));
+        assert!(!same_origin("data:text/html,a", "data:text/html,a"));
+    }
+    #[test]
+    fn external_protocol_app_resolves_mailto_and_ignores_unknown_or_blocked_schemes() {
+        assert!(external_protocol_app("mailto:test@example.com").is_some());
+        assert_eq!(external_protocol_app("herdr-nonexistent-scheme-xyz://open"), None);
+        assert_eq!(external_protocol_app("file:///etc/passwd"), None);
     }
     #[test]
     fn cursor_prefs_parses_style_and_idle_timeout() {

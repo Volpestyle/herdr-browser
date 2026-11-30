@@ -113,6 +113,7 @@ pub enum Event {
     Notice(String),
     Error(String),
     Auth(Auth),
+    ExternalProtocol(ExternalProtocol),
     Closed,
 }
 
@@ -220,6 +221,23 @@ impl Drop for Auth {
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Auth(proxy={}, origin={}, host={}:{})", self.is_proxy, self.origin, self.host, self.port)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalProtocol {
+    pub url: String,
+    pub scheme: String,
+    pub app: String,
+    pub origin: String,
+}
+impl ExternalProtocol {
+    fn prompt_label(&self) -> String {
+        if self.origin.is_empty() {
+            format!("Open {} ({}:)?", self.app, self.scheme)
+        } else {
+            format!("{} wants to open {} ({}:)", self.origin, self.app, self.scheme)
+        }
     }
 }
 
@@ -337,6 +355,7 @@ pub struct Browser {
     error: Option<String>,
     notice: Option<String>,
     auth: Option<Auth>,
+    external_protocol: Option<ExternalProtocol>,
     credentials: [Entity<InputState>; 2],
     allowed: Rc<Cell<bool>>,
     clear: Rc<RefCell<Vec<ClearCutout>>>,
@@ -469,6 +488,7 @@ impl Browser {
             error,
             notice: None,
             auth: None,
+            external_protocol: None,
             credentials,
             recording: Cell::new(false),
             allowed,
@@ -610,6 +630,9 @@ impl Browser {
                 self.loading = true;
                 self.auth = None;
                 let url_changed = self.url != url;
+                if url_changed {
+                    self.external_protocol = None;
+                }
                 if !same_host(&self.url, &url) {
                     self.title = url_label(&url);
                 }
@@ -723,6 +746,10 @@ impl Browser {
                     self.credentials[0].update(cx, |i, cx| i.focus(window, cx));
                 }
             }
+            Event::ExternalProtocol(request) => {
+                self.error = None;
+                self.external_protocol = Some(request);
+            }
         }
         cx.notify();
     }
@@ -787,6 +814,19 @@ impl Browser {
             input.update(cx, |i, cx| i.set_value("", window, cx));
         }
         self.focus_page();
+        cx.notify();
+    }
+
+    fn respond_external_protocol(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let Some(request) = self.external_protocol.take() else { return };
+        if allow {
+            #[cfg(target_os = "macos")]
+            if let Err(error) = macos::open_external_url(&request.url) {
+                self.error = Some(error);
+            }
+        } else {
+            self.focus_page();
+        }
         cx.notify();
     }
 
@@ -887,6 +927,7 @@ impl Browser {
         self.error = None;
         self.notice = None;
         self.auth = None;
+        self.external_protocol = None;
         if self.find_open {
             self.find_matches = None;
             self.find_final = false;
@@ -899,7 +940,7 @@ impl Browser {
     }
 
     pub fn inspect(&self) -> Value {
-        let mut out = json!({"engine":"Chromium/CEF", "pane":self.pane, "profile":self.profile, "url":self.url, "title":self.title, "loading":self.loading, "page_error":self.error, "notice":self.notice, "auth":self.auth.as_ref().map(|a| &a.host), "visible":self.allowed.get(), "find_open":self.find_open, "find_query":self.find_query, "find_matches":self.find_matches.map(|(a, t)| json!([a, t]))});
+        let mut out = json!({"engine":"Chromium/CEF", "pane":self.pane, "profile":self.profile, "url":self.url, "title":self.title, "loading":self.loading, "page_error":self.error, "notice":self.notice, "auth":self.auth.as_ref().map(|a| &a.host), "external_protocol":self.external_protocol.as_ref().map(|p| json!({"app":p.app,"scheme":p.scheme,"origin":p.origin})), "visible":self.allowed.get(), "find_open":self.find_open, "find_query":self.find_query, "find_matches":self.find_matches.map(|(a, t)| json!([a, t]))});
         #[cfg(target_os = "macos")]
         if let Some(host) = &self.host {
             out["native"] = host.inspect();
@@ -1037,6 +1078,9 @@ impl Browser {
             "browser.inspect" => return Ok(self.inspect()),
             #[cfg(target_os = "macos")]
             _ => {
+                if matches!(command, "browser.back" | "browser.forward" | "browser.reload") {
+                    self.external_protocol = None;
+                }
                 if let Some(host) = &self.host {
                     host.command(command)?;
                 }
@@ -1399,6 +1443,70 @@ impl Render for Browser {
                         .child(answer("browser-auth-cancel", "Cancel", false)),
                 )
             })
+            .when_some(
+                self.external_protocol
+                    .as_ref()
+                    .map(|p| (p.prompt_label(), p.app.clone())),
+                |el, (prompt, app)| {
+                    el.child(
+                        div()
+                            .id("browser-external-bar")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .bg(color("popover"))
+                            .border_b_1()
+                            .border_color(color("border"))
+                            .text_size(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(prompt),
+                            )
+                            .child(
+                                div()
+                                    .id("browser-external-open")
+                                    .flex_none()
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .bg(color("surface"))
+                                    .border_1()
+                                    .border_color(color("border"))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color("hover")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.respond_external_protocol(true, cx);
+                                    }))
+                                    .child(format!("Open {app}")),
+                            )
+                            .child(
+                                div()
+                                    .id("browser-external-cancel")
+                                    .flex_none()
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color("hover")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.respond_external_protocol(false, cx);
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    )
+                },
+            )
             .when_some(self.error.clone(), |el, error| {
                 el.child(
                     div()
@@ -1589,5 +1697,51 @@ mod tests {
         ] {
             assert!(address(input).is_err(), "{input}");
         }
+    }
+
+    #[gpui::test]
+    fn external_protocol_prompt_persists_through_same_page_load_and_clears_on_cancel_or_nav(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_base::init);
+        let url = "https://vibes.slack.com/ssb/signin_redirect?from_desktop_app=1";
+        let (browser, cx) = cx.add_window_view(|window, cx| {
+            super::Browser::new("browser-ext", &serde_json::json!({"url": url}), window, cx)
+        });
+        let req = super::ExternalProtocol {
+            url: "slack://open?team=T123".into(),
+            scheme: "slack".into(),
+            app: "Slack".into(),
+            origin: "vibes.slack.com".into(),
+        };
+        assert_eq!(req.prompt_label(), "vibes.slack.com wants to open Slack (slack:)");
+
+        browser.update_in(cx, |browser, window, cx| {
+            browser.event(super::Event::ExternalProtocol(req.clone()), window, cx);
+            browser.event(super::Event::Loading(url.into()), window, cx);
+            browser.event(super::Event::Loaded(url.into()), window, cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.external_protocol.as_ref(), Some(&req));
+            let info = browser.inspect();
+            assert_eq!(info["external_protocol"]["app"], "Slack");
+            assert_eq!(info["external_protocol"]["scheme"], "slack");
+            assert!(info["external_protocol"].get("url").is_none());
+        });
+
+        browser.update_in(cx, |browser, _, cx| {
+            browser.respond_external_protocol(false, cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert!(browser.external_protocol.is_none());
+        });
+
+        browser.update_in(cx, |browser, window, cx| {
+            browser.event(super::Event::ExternalProtocol(req.clone()), window, cx);
+            browser.event(super::Event::Loading("https://vibes.slack.com/other".into()), window, cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert!(browser.external_protocol.is_none());
+        });
     }
 }
