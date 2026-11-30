@@ -1281,3 +1281,87 @@ fn space_icons_use_colored_dots_tooltips_and_clankie_marks(cx: &mut TestAppConte
     assert!(menu.contains("mi-space-colors"), "space menu should render color swatches: {menu}");
     assert!(menu.contains("mi-color-teal") && menu.contains("mi-color-slate"), "all swatch colors should render: {menu}");
 }
+
+#[gpui::test]
+fn dragging_spaces_reorders_in_real_gpui_sidebar(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point, px};
+
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("machines".into(), json!([]));
+    values.insert(
+        "spaces".into(),
+        json!([
+            {"id":"s1","index":1,"name":"reviews","named":true,"folder":"/fixture/a","machine":null,"branch":null,"active":true,"status":"idle","tabs":[
+                {"id":"t1","index":1,"name":"tab one","named":true,"active":true,"status":"idle","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":null,"working_since":null},
+                {"id":"t2","index":2,"name":"tab two","named":true,"active":false,"status":"idle","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":null,"working_since":null}
+            ]},
+            {"id":"s2","index":2,"name":"general","named":true,"folder":"/fixture/b","machine":null,"branch":null,"active":false,"status":"idle","tabs":[]},
+            {"id":"s3","index":3,"name":"watchdog","named":true,"folder":"/fixture/c","machine":null,"branch":null,"active":false,"status":"idle","tabs":[]}
+        ]),
+    );
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store-drag.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(values, calls.clone()))
+        .unwrap();
+    gpui_shell::policy::set_default(policy);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let root = staged.wrapper(
+        "mods/spaces",
+        "this.shown = new Set(['s1','s2','s3']); this.open = new Set(['s1']); this.machines = []; this.refreshMachines = () => {};",
+    );
+    let window = cx.add_window(|window, cx| {
+        RootedView(runtime.try_load(&root, window, cx).unwrap())
+    });
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    context.run_until_parked();
+    context.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Header is 31px, "This computer" header is 26px (y=31..57).
+    // Rows: s1 (y=57..87), t1 (y=87..113), t2 (y=113..139), s2 (y=139..169), s3 (y=169..199).
+    let s3_pt = point(px(80.), px(184.));
+    let s1_pt = point(px(80.), px(72.));
+    let t1_pt = point(px(80.), px(100.));
+    let pad_pt = point(px(4.), px(72.));
+
+    // 1. Direct space-row to space-row drag: s3 -> s1
+    context.simulate_mouse_move(s3_pt, None, Modifiers::default());
+    context.simulate_mouse_down(s3_pt, MouseButton::Left, Modifiers::default());
+    context.simulate_mouse_move(s1_pt, Some(MouseButton::Left), Modifiers::default());
+    context.simulate_mouse_up(s1_pt, MouseButton::Left, Modifiers::default());
+    context.run_until_parked();
+    let direct_effects: Vec<_> = calls.borrow_mut().effects.drain(..).collect();
+
+    // 2. Drag s3 onto s1's expanded tab row (t1)
+    context.simulate_mouse_move(s3_pt, None, Modifiers::default());
+    context.simulate_mouse_down(s3_pt, MouseButton::Left, Modifiers::default());
+    context.simulate_mouse_move(t1_pt, Some(MouseButton::Left), Modifiers::default());
+    context.simulate_mouse_up(t1_pt, MouseButton::Left, Modifiers::default());
+    context.run_until_parked();
+    let tab_drop_effects: Vec<_> = calls.borrow_mut().effects.drain(..).collect();
+
+    // 3. Drag s3 over s1 and release slightly in the list padding
+    context.simulate_mouse_move(s3_pt, None, Modifiers::default());
+    context.simulate_mouse_down(s3_pt, MouseButton::Left, Modifiers::default());
+    context.simulate_mouse_move(s1_pt, Some(MouseButton::Left), Modifiers::default());
+    context.simulate_mouse_up(pad_pt, MouseButton::Left, Modifiers::default());
+    context.run_until_parked();
+    let pad_drop_effects: Vec<_> = calls.borrow_mut().effects.drain(..).collect();
+
+    assert_eq!(
+        direct_effects,
+        vec![("run".into(), vec![json!("space.move"), json!({"id": "s3", "index": 1})])]
+    );
+    assert_eq!(
+        tab_drop_effects,
+        vec![("run".into(), vec![json!("space.move"), json!({"id": "s3", "index": 1})])]
+    );
+    assert_eq!(
+        pad_drop_effects,
+        vec![("run".into(), vec![json!("space.move"), json!({"id": "s3", "index": 1})])]
+    );
+}

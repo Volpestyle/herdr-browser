@@ -277,6 +277,29 @@ export default class Spaces extends View {
     this.dragScrollIndex = -1;
   }
 
+  sameMachine(fromId, target) {
+    const source = spaces().find(s => s.id === fromId);
+    return Boolean(source && target && (source.machine ?? null) === (target.machine ?? null));
+  }
+
+  finishSpaceDrag(target, cx) {
+    const from = this.pressed;
+    const over = this.over;
+    this.clearDrag();
+    if (from === null) return false;
+    const dest = target && from !== target.id && this.sameMachine(from, target)
+      ? target.id
+      : (over && over !== from ? over : null);
+    if (dest) {
+      const index = spaces().findIndex(s => s.id === dest);
+      if (index !== -1) run("space.move", { id: from, index: index + 1 });
+    } else if (target && from === target.id) {
+      run("space.select", { id: target.id });
+    }
+    cx?.notify?.();
+    return true;
+  }
+
   dragRowIndex() {
     let key = null;
     if (this.tabOver?.kind === "tab") key = `tab:${this.tabOver.id}`;
@@ -849,9 +872,10 @@ export default class Spaces extends View {
           .when(fromIndex > i, line => line.top(0)),
       ))
       .when(Boolean(this.tabPressed) && this.tabOver?.kind === "space" && this.tabOver.id === w.id && this.tabPressed.space !== w.id, (el) => el.border_1().border_color(t.accent).bg(alpha(t.accent, "20")))
-      .on_mouse_down("left", () => {
+      .on_mouse_down("left", (_e, cx) => {
         this.pressed = w.id;
         this.over = w.id;
+        cx?.notify?.();
       })
       .on_mouse_move((_e, cx) => {
         if (shared("pane.drag")) this.paneOver = `space:${w.id}`;
@@ -866,8 +890,7 @@ export default class Spaces extends View {
           }
           return;
         }
-        const source = spaces().find(s => s.id === this.pressed);
-        const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
+        const over = this.pressed !== null && this.sameMachine(this.pressed, w) ? w.id : null;
         if (this.pressed !== null && this.over !== over) {
           this.over = over;
           cx.notify();
@@ -884,23 +907,20 @@ export default class Spaces extends View {
           return;
         }
         if (this.tabPressed) {
+          cx?.stop_propagation?.();
           const from = this.tabPressed;
           const over = this.tabOver;
           this.clearDrag();
           if (over?.kind === "space" && over.id === w.id && from.space !== w.id) {
             run("tab.move", { id: from.id, space: w.id });
           }
-          cx.notify();
+          cx?.notify?.();
           return;
         }
-        const from = this.pressed;
-        const over = this.over;
-        this.clearDrag();
-        if (from !== null && over === w.id && from !== w.id) {
-          const index = spaces().findIndex(s => s.id === w.id);
-          if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) run("space.select", { id: w.id });
-        cx.notify();
+        if (this.pressed !== null) {
+          cx?.stop_propagation?.();
+          this.finishSpaceDrag(w, cx);
+        }
       })
       .on_mouse_down("right", () => this.menu(w))
       .child(
@@ -976,6 +996,14 @@ export default class Spaces extends View {
         })
         .on_mouse_move((_e, cx) => {
           if (shared("pane.drag")) this.paneOver = `tab:${tab.id}`;
+          if (this.pressed !== null) {
+            const over = this.sameMachine(this.pressed, w) ? w.id : null;
+            if (this.over !== over) {
+              this.over = over;
+              cx.notify();
+            }
+            return;
+          }
           if (!this.tabPressed) return;
           const source = spaces().find((s) => s.id === this.tabPressed.space);
           const over = source && (source.machine ?? null) === (w.machine ?? null)
@@ -994,6 +1022,10 @@ export default class Spaces extends View {
             this.clearDrag();
             run("pane.move", { pane: pDrag.pane, tab: tab.id });
             cx.notify();
+            return;
+          }
+          if (this.pressed !== null) {
+            this.finishSpaceDrag(w, cx);
             return;
           }
           const from = this.tabPressed;
@@ -1027,6 +1059,7 @@ export default class Spaces extends View {
     const fill = spaceFill(w, t, colors);
     const tip = spaceTooltip(w, i, g, window()?.platform);
     const alert = w.status === "blocked" || w.status === "done";
+    const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -1039,7 +1072,30 @@ export default class Spaces extends View {
       .tooltip(tip)
       .when(w.active, (el) => el.bg(t.selected).child(div().absolute().left(1).w(2).h(14).rounded_full().bg(fill)))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => run("space.select", { id: w.id }))
+      .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
+      .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
+        div().absolute().left(2).right(2).h(2).bg(t.accent)
+          .when(fromIndex < i, line => line.bottom(0))
+          .when(fromIndex > i, line => line.top(0)),
+      ))
+      .on_mouse_down("left", (_e, cx) => {
+        this.pressed = w.id;
+        this.over = w.id;
+        cx?.notify?.();
+      })
+      .on_mouse_move((_e, cx) => {
+        const over = this.pressed !== null && this.sameMachine(this.pressed, w) ? w.id : null;
+        if (this.pressed !== null && this.over !== over) {
+          this.over = over;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        if (this.pressed !== null) {
+          cx.stop_propagation();
+          this.finishSpaceDrag(w, cx);
+        }
+      })
       .on_mouse_down("right", () => this.menu(w))
       .when(Boolean(tree), (el) => el.child(svg("mods/workspace-chrome/branch.svg").size(12).flex_none().text_color(w.active ? t.foreground : t.dim)))
       .when(!tree, (el) => el.child(spaceMark(w, fill, { active: w.active, compact: true })))
@@ -1077,7 +1133,14 @@ export default class Spaces extends View {
       .on_key_down((e, cx) => this.handleKey(e, cx))
       .on_mouse_move((e, cx) => this.updateDragScroll(e, cx))
       .on_hover((hovered) => { if (!hovered) { this.dragScrollDir = 0; this.dragScrollIndex = -1; } })
-      .on_mouse_up("left", (_e, cx) => { if (this.pressed || this.tabPressed) { this.clearDrag(); cx.notify(); } })
+      .on_mouse_up("left", (_e, cx) => {
+        if (this.pressed !== null) {
+          this.finishSpaceDrag(null, cx);
+        } else if (this.tabPressed) {
+          this.clearDrag();
+          cx.notify();
+        }
+      })
       .when(hasFocus, el => el.child(div().absolute().left(0).top(0).bottom(0).w(2).bg(t.accent)))
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(hasFocus ? t.accent : t.dim)
         .when(hasFocus, el => el.font_semibold())
@@ -1088,7 +1151,15 @@ export default class Spaces extends View {
       .child(v_flex().id("spaces-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (!this.isDragging() && this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
-        .on_mouse_up("left", (_e, cx) => { this.clearDrag(); cx.notify(); })
+        .on_mouse_up("left", (_e, cx) => {
+          if (this.pressed !== null) {
+            cx.stop_propagation();
+            this.finishSpaceDrag(null, cx);
+          } else {
+            this.clearDrag();
+            cx.notify();
+          }
+        })
         .children(list));
   }
 }

@@ -893,3 +893,71 @@ test("spaces list keeps a stable id, does not snap to active while dragging, and
   byId.get("spaces-list")!["on_size_change"]({ width: 200, height: 280 }, cx);
   expect(scrollCalls).toEqual([0]);
 });
+
+test("dragging a space reorders across expanded tab rows, fast drops, list padding, and compact rail", () => {
+  const snapshot: any[] = [
+    { id: "s1", name: "reviews", folder: "/a", active: true, tabs: [{ id: "t1", name: "one" }, { id: "t2", name: "two" }] },
+    { id: "s2", name: "general", folder: "/b", active: false, tabs: [{ id: "t3", name: "three" }] },
+    { id: "s3", name: "watchdog", folder: "/c", active: false, tabs: [] },
+  ];
+  const ran: any[] = [];
+  const byId = new Map<string, Record<string, (...args: any[]) => void>>();
+  const makeEl = (): any => {
+    const handlers: Record<string, (...args: any[]) => void> = {};
+    const proxy: any = new Proxy({}, {
+      get: (_, method) => (...args: any[]) => {
+        if (method === "id") byId.set(String(args[0]), handlers);
+        else if (method === "when") { if (args[0]) args[1](proxy); }
+        else if (String(method).startsWith("on_")) {
+          const key = method === "on_mouse_down" || method === "on_mouse_up" ? `${String(method)}:${args[0]}` : String(method);
+          handlers[key] = args.at(-1);
+        }
+        return proxy;
+      },
+    });
+    return proxy;
+  };
+  let sidebarWidth = 260;
+  const Spaces = new Function("View", "hc", "localStorage", "spaces", "panes", "focused", "run", "openOverlay", "v_flex", "h_flex", "div", "svg", "image", "shared", "machines", "exec", "window", "watchFolder", "ScrollHandle", "theme", "layout", "setShared", `${source}; return Spaces;`)(
+    class {}, async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    { setItem() {}, getItem: () => null },
+    () => snapshot, () => [], () => null,
+    (name: string, args: any) => ran.push([name, args]), () => {},
+    makeEl, makeEl, makeEl, makeEl, makeEl,
+    () => null, () => [{ name: null, layout: "ready" }], undefined, () => ({ active: true }), undefined,
+    { new: () => ({ scroll_to_item() {} }) },
+    () => new Proxy({}, { get: () => "#000000" }), () => ({ children: [{ id: "sidebar", size: { px: sidebarWidth } }] }), () => {},
+  );
+  const view = new Spaces();
+  const cx = { stop_propagation() {}, notify() {}, timer: { every() {} }, spawn() {} };
+  view.refreshMachines = () => {};
+  view.init({}, cx);
+  view.open = new Set(["s1", "s2"]);
+  view.render();
+
+  byId.get("space-s3")!["on_mouse_down:left"]({}, cx);
+  byId.get("space-tab-t1")!["on_mouse_move"]({}, cx);
+  expect(view.over).toBe("s1");
+  byId.get("space-tab-t1")!["on_mouse_up:left"]({}, cx);
+  expect(ran).toEqual([["space.move", { id: "s3", index: 1 }]]);
+
+  ran.length = 0;
+  byId.get("space-s3")!["on_mouse_down:left"]({}, cx);
+  byId.get("space-s2")!["on_mouse_up:left"]({}, cx);
+  expect(ran).toEqual([["space.move", { id: "s3", index: 2 }]]);
+
+  ran.length = 0;
+  byId.get("space-s3")!["on_mouse_down:left"]({}, cx);
+  byId.get("space-s1")!["on_mouse_move"]({}, cx);
+  byId.get("spaces-list")!["on_mouse_up:left"]({}, cx);
+  expect(ran).toEqual([["space.move", { id: "s3", index: 1 }]]);
+
+  ran.length = 0;
+  sidebarWidth = 60;
+  byId.clear();
+  view.render();
+  byId.get("space-s3")!["on_mouse_down:left"]({}, cx);
+  byId.get("space-s1")!["on_mouse_move"]({}, cx);
+  byId.get("space-s1")!["on_mouse_up:left"]({}, cx);
+  expect(ran).toEqual([["space.move", { id: "s3", index: 1 }]]);
+});
