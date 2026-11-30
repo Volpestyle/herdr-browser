@@ -592,6 +592,21 @@ test("unnamed browser tabs in spaces show their page title or url host", () => {
   expect(tabName({ name: "Custom", named: true }, { mod: "native-browser", title: "Datadog Monitor", url: "https://app.datadoghq.com" })).toBe("Custom");
 });
 
+test("tab names in spaces match the top tab bar for agents, shells, and manual names", () => {
+  const tabName = new Function("View", `${source}; return tabName;`)(class {});
+  const claude = { program: { name: "Claude Code", key: "claude", agent: true }, terminal: "t2", title: "ORC-979 Mitto agent update" };
+  expect(tabName({ name: "1", named: false }, claude)).toBe("ORC-979 Mitto agent update");
+  expect(tabName({ name: "Claude Code", named: true }, claude)).toBe("ORC-979 Mitto agent update");
+  expect(tabName({ name: "1", named: false }, { ...claude, title: "✦ [web] login" })).toBe("[web] login");
+  expect(tabName({ name: "1", named: false }, { ...claude, title: "[ ! ] review PR" })).toBe("review PR");
+  expect(tabName({ name: "fix login", named: true }, claude)).toBe("fix login");
+  expect(tabName({ name: "1", named: false }, { ...claude, title: "~/src/api" })).toBe("Claude Code");
+  expect(tabName({ name: "1", named: false }, { ...claude, title: "✦ /tmp" })).toBe("Claude Code");
+  expect(tabName({ name: "1", named: false }, { ...claude, title: "t2" })).toBe("Claude Code");
+  expect(tabName({ name: "1", named: false }, { program: { name: "zsh", key: "zsh" }, title: "vim notes.md" })).toBe("zsh");
+  expect(tabName({ name: "1", named: false }, undefined)).toBe("Terminal");
+});
+
 test("browser tabs in spaces render multicolor images, brand-tinted svgs, and globe fallbacks", () => {
   const svgs: { path: string; color?: string }[] = [];
   const imgs: string[] = [];

@@ -183,14 +183,16 @@ function browserLabel(p) {
   return "Browser";
 }
 
-// A tab nobody named goes by its program's own title, unless that is only a path or host.
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+
 function tabName(tab, p) {
-  if (tab.named) return tab.name;
-  if (p?.mod === "native-browser") return browserLabel(p);
-  const prog = p?.program;
-  const live = (p?.title ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-  const telling = live && live !== prog?.name && live.toLowerCase() !== prog?.key && !/^[~/]/.test(live) && !live.includes("@");
-  return telling ? live : prog?.name || tab.name;
+  const prog = p?.program?.name;
+  const base = tab.named ? tab.name : prog ?? (p?.mod === "native-browser" ? browserLabel(p) : "Terminal");
+  if (!p?.program?.agent) return base;
+  const live = clean(p.title);
+  const path = /^[~/]|^[A-Za-z]:\\/.test((p.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== p.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== p.program.key;
+  return (tab.name === prog || !tab.named) && telling ? live : base;
 }
 
 function tabIcon(p, t) {
