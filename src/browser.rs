@@ -339,6 +339,12 @@ pub struct ClearCutout {
     pub toast: bool,
 }
 
+const NOTICE_AUTO_DISMISS: std::time::Duration = std::time::Duration::from_secs(6);
+
+fn notice_auto_dismisses(message: &str) -> bool {
+    !message.starts_with("Downloading ")
+}
+
 pub struct Browser {
     pane: String,
     profile: String,
@@ -367,6 +373,7 @@ pub struct Browser {
     _credentials: [Subscription; 2],
     _favorites: Subscription,
     _events: Task<()>,
+    _notice_dismiss: Option<Task<()>>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -500,6 +507,7 @@ impl Browser {
             _credentials: submit,
             _favorites: favorites,
             _events: events,
+            _notice_dismiss: None,
         }
     }
 
@@ -731,6 +739,12 @@ impl Browser {
             }
             Event::Notice(message) => {
                 self.loading = false;
+                self._notice_dismiss = notice_auto_dismisses(&message).then(|| {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(NOTICE_AUTO_DISMISS).await;
+                        let _ = this.update(cx, |browser, cx| browser.dismiss_notice(cx));
+                    })
+                });
                 self.notice = Some(message);
             }
             Event::Error(message) => {
@@ -926,6 +940,7 @@ impl Browser {
         self.loading = true;
         self.error = None;
         self.notice = None;
+        self._notice_dismiss = None;
         self.auth = None;
         self.external_protocol = None;
         if self.find_open {
@@ -937,6 +952,12 @@ impl Browser {
         cx.emit(BrowserEvent::MetaChanged);
         cx.notify();
         Ok(json!({"url":url}))
+    }
+
+    fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self._notice_dismiss = None;
+        cx.notify();
     }
 
     pub fn inspect(&self) -> Value {
@@ -1080,6 +1101,8 @@ impl Browser {
             _ => {
                 if matches!(command, "browser.back" | "browser.forward" | "browser.reload") {
                     self.external_protocol = None;
+                    self.notice = None;
+                    self._notice_dismiss = None;
                 }
                 if let Some(host) = &self.host {
                     host.command(command)?;
@@ -1392,10 +1415,41 @@ impl Render for Browser {
             .when_some(self.notice.clone(), |el, message| {
                 el.child(
                     div()
+                        .id("browser-notice-bar")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
                         .px(px(10.))
                         .py(px(4.))
+                        .bg(color("popover"))
+                        .border_b_1()
+                        .border_color(color("border"))
                         .text_size(px(12.))
-                        .child(message),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(message),
+                        )
+                        .child(
+                            div()
+                                .id("browser-notice-close")
+                                .flex_none()
+                                .w(px(22.))
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(color("foreground"))
+                                .hover(|s| s.bg(color("hover")))
+                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_notice(cx)))
+                                .child("×"),
+                        ),
                 )
             })
             .when_some(self.auth.as_ref().map(Auth::prompt_label), |el, prompt| {
@@ -1742,6 +1796,54 @@ mod tests {
         });
         browser.read_with(cx, |browser, _| {
             assert!(browser.external_protocol.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn download_notice_can_be_dismissed_and_auto_dismisses_when_complete(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_base::init);
+        assert!(!super::notice_auto_dismisses("Downloading to /tmp/file.mp4"));
+        assert!(super::notice_auto_dismisses("Download saved to /tmp/file.mp4"));
+        assert!(super::notice_auto_dismisses("Download canceled"));
+
+        let (browser, cx) = cx.add_window_view(|window, cx| {
+            super::Browser::new("browser-notice", &serde_json::json!({"url": "https://example.com"}), window, cx)
+        });
+
+        browser.update_in(cx, |browser, window, cx| {
+            browser.event(super::Event::Notice("Downloading to /tmp/a.mp4".into()), window, cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.notice.as_deref(), Some("Downloading to /tmp/a.mp4"));
+            assert!(browser._notice_dismiss.is_none());
+        });
+
+        browser.update_in(cx, |browser, window, cx| {
+            browser.event(super::Event::Notice("Download saved to /tmp/a.mp4".into()), window, cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.notice.as_deref(), Some("Download saved to /tmp/a.mp4"));
+            assert!(browser._notice_dismiss.is_some());
+        });
+
+        browser.update_in(cx, |browser, _, cx| {
+            browser.dismiss_notice(cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert!(browser.notice.is_none());
+            assert!(browser._notice_dismiss.is_none());
+        });
+
+        browser.update_in(cx, |browser, window, cx| {
+            browser.event(super::Event::Notice("Download saved to /tmp/b.mp4".into()), window, cx);
+        });
+        cx.background_executor.advance_clock(super::NOTICE_AUTO_DISMISS);
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert!(browser.notice.is_none());
+            assert!(browser._notice_dismiss.is_none());
         });
     }
 }
