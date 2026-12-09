@@ -73,7 +73,7 @@ export default class Pane extends View {
     const p = this.me();
     if (!p) return div();
     const browser = p.mod === "native-browser";
-    const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || (browser ? "Browser" : "shell");
+    const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || (browser ? "Browser" : "shell");
     const pic = browser
       ? browserIcon(p, t.dim)
       : icon(p.program, 14, t.dim);

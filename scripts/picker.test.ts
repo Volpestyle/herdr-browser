@@ -232,3 +232,27 @@ test("picker matches and labels unnamed browser tabs by page title and url", () 
   walk(tree);
   expect(texts).toContain("ORC-123 Linear");
 });
+
+test("picker spaceAvatar keeps complete emoji sequences and space heads keep the full label", () => {
+  const spaceAvatar = new Function("View", `${source.replace(/^import .*$/gm, "").replace("export default class Picker extends View", "class Picker extends View")}; return spaceAvatar;`)(class {});
+  expect(spaceAvatar("\u2699\uFE0F ops")).toBe("\u2699\uFE0F");
+  expect(spaceAvatar("\u270C\u{1F3FB} peace")).toBe("\u270C\u{1F3FB}");
+  expect(spaceAvatar("plain")).toBe("P");
+  const view = picker(0);
+  testSpaces = [
+    { id: "gear", name: "\u2699\uFE0F ops", status: "working", tabs: [{ id: "gear-tab", name: "notes" }] },
+    { id: "peace", name: "\u270C\u{1F3FB} peace", status: "working", tabs: [{ id: "peace-tab", name: "notes" }] },
+    { id: "plain", name: "plain", status: "working", tabs: [{ id: "plain-tab", name: "build" }] },
+  ];
+  const tree = view.render();
+  const head = (text: string, root: Element = tree): Element | undefined => {
+    if (root?.nodes?.includes(text as any)) return root;
+    for (const child of root?.nodes ?? []) {
+      const found = head(text, child);
+      if (found) return found;
+    }
+  };
+  expect(head("\u2699\uFE0F ops")).toBeDefined();
+  expect(head("\u270C\u{1F3FB} peace")).toBeDefined();
+  expect(head("plain")).toBeDefined();
+});
