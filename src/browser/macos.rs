@@ -521,6 +521,7 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> { Some(Navigation::new(None)) }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(PopupLife::new()) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(Download::new(None, self.ask)) }
+        fn permission_handler(&self) -> Option<PermissionHandler> { Some(Permissions::new(None, self.ask)) }
     }
 }
 wrap_focus_handler! {
@@ -641,66 +642,6 @@ wrap_find_handler! {
     }
 }
 
-fn normalize_media_origin(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let rest = if let Some(rest) = trimmed.strip_prefix("https://") {
-        let authority = rest.split('/').next()?;
-        if authority.is_empty() || authority.contains('@') {
-            return None;
-        }
-        return Some(format!("https://{}", authority.to_ascii_lowercase()));
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        rest
-    } else {
-        return None;
-    };
-    let authority = rest.split('/').next()?;
-    let host = if authority.starts_with('[') {
-        authority.split(']').next()?.trim_start_matches('[')
-    } else {
-        authority.split(':').next()?
-    };
-    if matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1") {
-        Some(format!("http://{}", authority.to_ascii_lowercase()))
-    } else {
-        None
-    }
-}
-
-fn media_permission_kind(audio: bool, video: bool) -> Option<(&'static str, &'static str)> {
-    match (audio, video) {
-        (true, true) => Some(("camera_and_microphone", "camera and microphone")),
-        (true, false) => Some(("microphone", "microphone")),
-        (false, true) => Some(("camera", "camera")),
-        (false, false) => None,
-    }
-}
-
-fn media_permissions_path() -> std::path::PathBuf {
-    crate::mods::app_dir().join("media-permissions.json")
-}
-
-fn load_media_permissions(path: &std::path::Path) -> HashMap<String, bool> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<HashMap<String, bool>>(&text).ok())
-        .unwrap_or_default()
-}
-
-fn save_media_permissions(path: &std::path::Path, map: &HashMap<String, bool>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(bytes) = serde_json::to_vec_pretty(map) {
-        let _ = std::fs::write(path, bytes);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-}
-
 fn prompt_media_permission_macos(origin: &str, label: &str) -> bool {
     autoreleasepool(|_| unsafe {
         let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
@@ -717,39 +658,70 @@ fn prompt_media_permission_macos(origin: &str, label: &str) -> bool {
     })
 }
 
-fn decide_media_permission_with<F>(
-    ask: bool,
+fn dispatch_media_permission(
+    tx: Option<&Tx>,
+    popup_ask: bool,
     raw_origin: &str,
     audio: bool,
     video: bool,
     store_path: &std::path::Path,
-    prompt: F,
-) -> bool
-where
-    F: FnOnce(&str, &str) -> bool,
-{
-    if !ask {
-        return false;
-    }
-    let Some((kind_key, label)) = media_permission_kind(audio, video) else {
-        return false;
+    popup_prompt: impl FnOnce(&str, &str) -> bool,
+    finish: Box<dyn FnOnce(bool)>,
+) {
+    let Some(origin) = super::normalize_media_origin(raw_origin) else {
+        finish(false);
+        return;
     };
-    let Some(origin) = normalize_media_origin(raw_origin) else {
-        return false;
-    };
-    let key = format!("{origin}|{kind_key}");
-    let mut map = load_media_permissions(store_path);
-    if let Some(&saved) = map.get(&key) {
-        return saved;
+    let mut perms = super::MediaPermissions::load_from(store_path);
+    match perms.evaluate(&origin, audio, video) {
+        super::MediaDecision::Allow => {
+            if let Some(tx) = tx {
+                let _ = tx.try_send(Event::MediaPermissionChanged(origin));
+            }
+            finish(true);
+        }
+        super::MediaDecision::Deny => {
+            if let Some(tx) = tx {
+                let _ = tx.try_send(Event::MediaPermissionChanged(origin));
+            }
+            finish(false);
+        }
+        super::MediaDecision::Prompt {
+            audio: ask_audio,
+            video: ask_video,
+        } => {
+            if let Some(tx) = tx {
+                // Non-blocking inline pane banner works for both person and agent panes;
+                // if sending fails, MediaPermission::drop cancels the CEF callback.
+                let _ = tx.try_send(Event::MediaPermission(super::MediaPermission {
+                    origin,
+                    audio,
+                    video,
+                    ask_audio,
+                    ask_video,
+                    reply: Some(finish),
+                }));
+                return;
+            }
+            // Top-level popups have no GPUI pane banner; never block unattended agent popups.
+            if !popup_ask {
+                finish(false);
+                return;
+            }
+            let Some(label) = super::media_permission_label(ask_audio, ask_video) else {
+                finish(false);
+                return;
+            };
+            let allowed = popup_prompt(&origin, label);
+            perms.set(&origin, ask_audio, ask_video, allowed);
+            perms.save_to(store_path);
+            finish(allowed);
+        }
     }
-    let allowed = prompt(&origin, label);
-    map.insert(key, allowed);
-    save_media_permissions(store_path, &map);
-    allowed
 }
 
 wrap_permission_handler! {
-    struct Permissions { ask: bool }
+    struct Permissions { tx: Option<Tx>, ask: bool }
     impl PermissionHandler {
         fn on_request_media_access_permission(
             &self,
@@ -766,22 +738,25 @@ wrap_permission_handler! {
             if requested_device == 0 {
                 return 0;
             }
+            let Some(callback) = callback else { return 1 };
+            let callback = callback.clone();
             let origin = requesting_origin.map(CefString::to_string).unwrap_or_default();
-            let allowed = decide_media_permission_with(
+            dispatch_media_permission(
+                self.tx.as_ref(),
                 self.ask,
                 &origin,
                 (requested_device & audio_bit) != 0,
                 (requested_device & video_bit) != 0,
-                &media_permissions_path(),
+                &super::MediaPermissions::path(),
                 prompt_media_permission_macos,
+                Box::new(move |allowed| {
+                    if allowed {
+                        callback.cont(requested_device);
+                    } else {
+                        callback.cancel();
+                    }
+                }),
             );
-            if let Some(callback) = callback {
-                if allowed {
-                    callback.cont(requested_device);
-                } else {
-                    callback.cancel();
-                }
-            }
             1
         }
 
@@ -794,28 +769,32 @@ wrap_permission_handler! {
             callback: Option<&mut PermissionPromptCallback>,
         ) -> i32 {
             let mic_bit = PermissionRequestTypes::MIC_STREAM.get_raw();
-            let cam_bit = PermissionRequestTypes::CAMERA_STREAM.get_raw();
+            let cam_bit = PermissionRequestTypes::CAMERA_STREAM.get_raw()
+                | PermissionRequestTypes::CAMERA_PAN_TILT_ZOOM.get_raw();
             let media_mask = mic_bit | cam_bit;
             let requested_media = requested_permissions & media_mask;
             if requested_media == 0 {
                 return 0;
             }
+            let Some(callback) = callback else { return 1 };
+            let callback = callback.clone();
             let origin = requesting_origin.map(CefString::to_string).unwrap_or_default();
-            let allowed = decide_media_permission_with(
+            dispatch_media_permission(
+                self.tx.as_ref(),
                 self.ask,
                 &origin,
                 (requested_media & mic_bit) != 0,
                 (requested_media & cam_bit) != 0,
-                &media_permissions_path(),
+                &super::MediaPermissions::path(),
                 prompt_media_permission_macos,
+                Box::new(move |allowed| {
+                    callback.cont(if allowed {
+                        PermissionRequestResult::ACCEPT
+                    } else {
+                        PermissionRequestResult::DENY
+                    });
+                }),
             );
-            if let Some(callback) = callback {
-                callback.cont(if allowed {
-                    PermissionRequestResult::ACCEPT
-                } else {
-                    PermissionRequestResult::DENY
-                });
-            }
             1
         }
     }
@@ -832,7 +811,7 @@ wrap_client! {
         fn keyboard_handler(&self) -> Option<KeyboardHandler> { Some(Keys::new()) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(Download::new(Some(self.tx.clone()), self.ask)) }
         fn find_handler(&self) -> Option<FindHandler> { Some(Find::new(self.tx.clone())) }
-        fn permission_handler(&self) -> Option<PermissionHandler> { Some(Permissions::new(self.ask)) }
+        fn permission_handler(&self) -> Option<PermissionHandler> { Some(Permissions::new(Some(self.tx.clone()), self.ask)) }
     }
 }
 struct CursorLayers {
@@ -3029,34 +3008,63 @@ mod tests {
         assert_eq!(keys["global"]["cmd-ctrl-]"]["args"]["by"].as_i64(), Some(1));
     }
     #[test]
-    fn media_permission_policy_denies_agent_and_persists_person_choices() {
-        use super::{decide_media_permission_with, normalize_media_origin};
-        assert_eq!(
-            normalize_media_origin("https://JCVOLPE.ME/admin"),
-            Some("https://jcvolpe.me".into())
-        );
-        assert_eq!(
-            normalize_media_origin("http://127.0.0.1:3000/"),
-            Some("http://127.0.0.1:3000".into())
-        );
-        assert_eq!(normalize_media_origin("http://example.com/"), None);
-        assert_eq!(normalize_media_origin("file:///tmp/test.html"), None);
+    fn media_permission_dispatch_prompts_inline_for_panes_and_guards_agent_popups() {
+        use super::dispatch_media_permission;
+        use crate::browser::{Event, MediaPermissions};
+        use std::cell::Cell;
+        use std::rc::Rc;
 
         let dir = std::env::temp_dir().join(format!("hb-media-perm-{}", std::process::id()));
         let store = dir.join("media-permissions.json");
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(!decide_media_permission_with(
+        // Agent panes (popup_ask=false, tx=Some) route to the non-blocking inline banner.
+        let (tx, rx) = async_channel::unbounded();
+        let outcome = Rc::new(Cell::new(None));
+        let out_clone = outcome.clone();
+        dispatch_media_permission(
+            Some(&tx),
+            false,
+            "https://myaccount.google.com/embedded/verification",
+            false,
+            true,
+            &store,
+            |_, _| panic!("pane requests must not use modal popup prompt"),
+            Box::new(move |allowed| out_clone.set(Some(allowed))),
+        );
+        let event = rx.try_recv().expect("inline prompt event");
+        match event {
+            Event::MediaPermission(mut req) => {
+                assert_eq!(req.origin, "https://myaccount.google.com");
+                assert!(!req.audio && req.video);
+                assert!(!req.ask_audio && req.ask_video);
+                (req.reply.take().unwrap())(true);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(outcome.get(), Some(true));
+
+        // Agent popups (tx=None, popup_ask=false) never show a modal alert when undecided.
+        let popup_denied = Rc::new(Cell::new(None));
+        let pd = popup_denied.clone();
+        dispatch_media_permission(
+            None,
             false,
             "https://jcvolpe.me/",
             true,
             false,
             &store,
-            |_, _| panic!("agent panes must never prompt")
-        ));
+            |_, _| panic!("agent popups must not show modal prompt"),
+            Box::new(move |allowed| pd.set(Some(allowed))),
+        );
+        assert_eq!(popup_denied.get(), Some(false));
 
+        // Person popups prompt once and persist; subsequent popup/pane calls reuse it.
         let mut prompts = 0;
-        assert!(decide_media_permission_with(
+        let popup_allowed = Rc::new(Cell::new(None));
+        let pa = popup_allowed.clone();
+        dispatch_media_permission(
+            None,
             true,
             "https://jcvolpe.me/",
             true,
@@ -3067,17 +3075,29 @@ mod tests {
                 assert_eq!(origin, "https://jcvolpe.me");
                 assert_eq!(label, "microphone");
                 true
-            }
-        ));
-        assert!(decide_media_permission_with(
-            true,
+            },
+            Box::new(move |allowed| pa.set(Some(allowed))),
+        );
+        assert_eq!(popup_allowed.get(), Some(true));
+        assert_eq!(prompts, 1);
+
+        // Saved allow works even for agent popups without prompting again.
+        let reused = Rc::new(Cell::new(None));
+        let r = reused.clone();
+        dispatch_media_permission(
+            None,
+            false,
             "https://jcvolpe.me/admin",
             true,
             false,
             &store,
-            |_, _| panic!("persisted allow should not re-prompt")
-        ));
-        assert_eq!(prompts, 1);
+            |_, _| panic!("persisted allow should not re-prompt"),
+            Box::new(move |allowed| r.set(Some(allowed))),
+        );
+        assert_eq!(reused.get(), Some(true));
+
+        let saved = MediaPermissions::load_from(&store);
+        assert_eq!(saved.capability("https://jcvolpe.me", "microphone"), Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

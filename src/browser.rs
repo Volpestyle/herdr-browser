@@ -114,6 +114,8 @@ pub enum Event {
     Error(String),
     Auth(Auth),
     ExternalProtocol(ExternalProtocol),
+    MediaPermission(MediaPermission),
+    MediaPermissionChanged(String),
     Closed,
 }
 
@@ -177,6 +179,193 @@ impl SessionState {
 
     pub fn prune(&mut self, keep_pane: impl Fn(&str) -> bool) {
         self.openers.retain(|_, pane| keep_pane(pane));
+    }
+}
+
+/// Normalize a media permission origin to a secure `https://` or local `http://` origin.
+pub fn normalize_media_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let secure = match parsed.scheme() {
+        "https" => true,
+        "http" => {
+            matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+                || host.ends_with(".localhost")
+        }
+        _ => false,
+    };
+    if !secure {
+        return None;
+    }
+    match parsed.port() {
+        Some(port) => Some(format!("{}://{host}:{port}", parsed.scheme())),
+        None => Some(format!("{}://{host}", parsed.scheme())),
+    }
+}
+
+pub fn media_permission_label(audio: bool, video: bool) -> Option<&'static str> {
+    match (audio, video) {
+        (true, true) => Some("camera and microphone"),
+        (true, false) => Some("microphone"),
+        (false, true) => Some("camera"),
+        (false, false) => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaDecision {
+    Allow,
+    Deny,
+    Prompt { audio: bool, video: bool },
+}
+
+/// Persisted per-origin camera and microphone choices, stored in media-permissions.json.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaPermissions {
+    map: std::collections::HashMap<String, bool>,
+    path: std::path::PathBuf,
+}
+impl Global for MediaPermissions {}
+
+impl MediaPermissions {
+    pub fn path() -> std::path::PathBuf {
+        crate::mods::app_dir().join("media-permissions.json")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        let map = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<std::collections::HashMap<String, bool>>(&text).ok())
+            .unwrap_or_default();
+        Self {
+            map,
+            path: path.to_path_buf(),
+        }
+    }
+
+    pub fn reload(&mut self) {
+        self.map = Self::load_from(&self.path).map;
+    }
+
+    pub fn save(&self) {
+        self.save_to(&self.path);
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(&self.map) else {
+            return;
+        };
+        let temp = path.with_extension("json.tmp");
+        if std::fs::write(&temp, bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+            }
+            if std::fs::rename(&temp, path).is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+        }
+    }
+
+    pub fn capability(&self, origin: &str, kind: &str) -> Option<bool> {
+        self.map
+            .get(&format!("{origin}|{kind}"))
+            .or_else(|| self.map.get(&format!("{origin}|camera_and_microphone")))
+            .copied()
+    }
+
+    pub fn site_state(&self, origin: &str) -> (Option<bool>, Option<bool>) {
+        (
+            self.capability(origin, "camera"),
+            self.capability(origin, "microphone"),
+        )
+    }
+
+    pub fn evaluate(&self, origin: &str, audio: bool, video: bool) -> MediaDecision {
+        if !audio && !video {
+            return MediaDecision::Deny;
+        }
+        let saved_audio = self.capability(origin, "microphone");
+        let saved_video = self.capability(origin, "camera");
+        if (audio && saved_audio == Some(false)) || (video && saved_video == Some(false)) {
+            return MediaDecision::Deny;
+        }
+        let ask_audio = audio && saved_audio != Some(true);
+        let ask_video = video && saved_video != Some(true);
+        if !ask_audio && !ask_video {
+            MediaDecision::Allow
+        } else {
+            MediaDecision::Prompt {
+                audio: ask_audio,
+                video: ask_video,
+            }
+        }
+    }
+
+    pub fn set(&mut self, origin: &str, audio: bool, video: bool, allowed: bool) {
+        let legacy_key = format!("{origin}|camera_and_microphone");
+        if let Some(legacy) = self.map.remove(&legacy_key) {
+            self.map.entry(format!("{origin}|camera")).or_insert(legacy);
+            self.map.entry(format!("{origin}|microphone")).or_insert(legacy);
+        }
+        if video {
+            self.map.insert(format!("{origin}|camera"), allowed);
+        }
+        if audio {
+            self.map.insert(format!("{origin}|microphone"), allowed);
+        }
+    }
+}
+
+/// A page's camera/microphone access request, answered inline in the pane. Dropping cancels it.
+pub struct MediaPermission {
+    pub origin: String,
+    pub audio: bool,
+    pub video: bool,
+    pub ask_audio: bool,
+    pub ask_video: bool,
+    pub reply: Option<Box<dyn FnOnce(bool)>>,
+}
+
+impl MediaPermission {
+    fn prompt_label(&self) -> String {
+        let kind = media_permission_label(self.ask_audio, self.ask_video)
+            .or_else(|| media_permission_label(self.audio, self.video))
+            .unwrap_or("camera or microphone");
+        format!("Allow {} to use your {kind}?", url_label(&self.origin))
+    }
+
+    fn resolve(&mut self, allowed: bool) {
+        if let Some(reply) = self.reply.take() {
+            reply(allowed);
+        }
+    }
+}
+
+impl Drop for MediaPermission {
+    fn drop(&mut self) {
+        self.resolve(false);
+    }
+}
+
+impl std::fmt::Debug for MediaPermission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MediaPermission(origin={}, audio={}, video={})",
+            self.origin, self.audio, self.video
+        )
     }
 }
 
@@ -362,6 +551,8 @@ pub struct Browser {
     notice: Option<String>,
     auth: Option<Auth>,
     external_protocol: Option<ExternalProtocol>,
+    media_prompts: Vec<MediaPermission>,
+    media_origins: Vec<String>,
     credentials: [Entity<InputState>; 2],
     allowed: Rc<Cell<bool>>,
     clear: Rc<RefCell<Vec<ClearCutout>>>,
@@ -372,6 +563,7 @@ pub struct Browser {
     _find_input: Subscription,
     _credentials: [Subscription; 2],
     _favorites: Subscription,
+    _media_permissions: Subscription,
     _events: Task<()>,
     _notice_dismiss: Option<Task<()>>,
 }
@@ -454,6 +646,10 @@ impl Browser {
             cx.set_global(Favorites::load());
         }
         let favorites = cx.observe_global::<Favorites>(|_, cx| cx.notify());
+        if !cx.has_global::<MediaPermissions>() {
+            cx.set_global(MediaPermissions::load());
+        }
+        let media_permissions = cx.observe_global::<MediaPermissions>(|_, cx| cx.notify());
         let profile = props
             .get("profile")
             .and_then(Value::as_str)
@@ -496,6 +692,8 @@ impl Browser {
             notice: None,
             auth: None,
             external_protocol: None,
+            media_prompts: Vec::new(),
+            media_origins: Vec::new(),
             credentials,
             recording: Cell::new(false),
             allowed,
@@ -506,6 +704,7 @@ impl Browser {
             _find_input: find_subscription,
             _credentials: submit,
             _favorites: favorites,
+            _media_permissions: media_permissions,
             _events: events,
             _notice_dismiss: None,
         }
@@ -643,6 +842,8 @@ impl Browser {
                 }
                 if !same_host(&self.url, &url) {
                     self.title = url_label(&url);
+                    self.media_prompts.clear();
+                    self.media_origins.clear();
                 }
                 self.url = url;
                 if self.find_open {
@@ -764,6 +965,26 @@ impl Browser {
                 self.error = None;
                 self.external_protocol = Some(request);
             }
+            Event::MediaPermission(mut request) => {
+                self.note_media_origin(&request.origin);
+                cx.global_mut::<MediaPermissions>().reload();
+                match cx
+                    .global::<MediaPermissions>()
+                    .evaluate(&request.origin, request.audio, request.video)
+                {
+                    MediaDecision::Allow => request.resolve(true),
+                    MediaDecision::Deny => request.resolve(false),
+                    MediaDecision::Prompt { audio, video } => {
+                        request.ask_audio = audio;
+                        request.ask_video = video;
+                        self.media_prompts.push(request);
+                    }
+                }
+            }
+            Event::MediaPermissionChanged(origin) => {
+                self.note_media_origin(&origin);
+                cx.global_mut::<MediaPermissions>().reload();
+            }
         }
         cx.notify();
     }
@@ -842,6 +1063,88 @@ impl Browser {
             self.focus_page();
         }
         cx.notify();
+    }
+
+    fn note_media_origin(&mut self, origin: &str) {
+        if normalize_media_origin(&self.url).as_deref() != Some(origin)
+            && !self.media_origins.iter().any(|o| o == origin)
+        {
+            self.media_origins.push(origin.to_owned());
+        }
+    }
+
+    fn drain_resolved_media_prompts(&mut self, cx: &App) {
+        let perms = cx.global::<MediaPermissions>();
+        let mut remaining = Vec::with_capacity(self.media_prompts.len());
+        for mut req in self.media_prompts.drain(..) {
+            match perms.evaluate(&req.origin, req.audio, req.video) {
+                MediaDecision::Allow => req.resolve(true),
+                MediaDecision::Deny => req.resolve(false),
+                MediaDecision::Prompt { audio, video } => {
+                    req.ask_audio = audio;
+                    req.ask_video = video;
+                    remaining.push(req);
+                }
+            }
+        }
+        self.media_prompts = remaining;
+    }
+
+    fn answer_media_permission(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        if self.media_prompts.is_empty() {
+            return;
+        }
+        let mut active = self.media_prompts.remove(0);
+        {
+            let perms = cx.global_mut::<MediaPermissions>();
+            perms.set(&active.origin, active.ask_audio, active.ask_video, allowed);
+            perms.save();
+        }
+        active.resolve(allowed);
+        self.drain_resolved_media_prompts(cx);
+        self.focus_page();
+        cx.notify();
+    }
+
+    fn toggle_media_permission(
+        &mut self,
+        origin: &str,
+        audio: bool,
+        video: bool,
+        allowed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let perms = cx.global_mut::<MediaPermissions>();
+            perms.set(origin, audio, video, allowed);
+            perms.save();
+        }
+        self.drain_resolved_media_prompts(cx);
+        cx.notify();
+    }
+
+    fn active_media_pills(&self, cx: &App) -> Vec<(String, bool, bool, bool)> {
+        let perms = cx.global::<MediaPermissions>();
+        let mut origins = Vec::new();
+        if let Some(main) = normalize_media_origin(&self.url) {
+            origins.push(main);
+        }
+        for origin in &self.media_origins {
+            if !origins.iter().any(|o| o == origin) {
+                origins.push(origin.clone());
+            }
+        }
+        let mut pills = Vec::new();
+        for origin in origins {
+            let (cam, mic) = perms.site_state(&origin);
+            if let Some(allowed) = cam {
+                pills.push((origin.clone(), false, true, allowed));
+            }
+            if let Some(allowed) = mic {
+                pills.push((origin, true, false, allowed));
+            }
+        }
+        pills
     }
 
     pub fn set_allowed(&self, allowed: bool) {
@@ -1239,6 +1542,46 @@ impl Render for Browser {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_favorite(cx)))
                         .child(if starred { "★" } else { "☆" })
                 })
+                .children(self.active_media_pills(cx).into_iter().enumerate().map(
+                    |(i, (origin, audio, video, allowed))| {
+                        let label = match (video, allowed) {
+                            (true, true) => "Cam",
+                            (true, false) => "Cam blocked",
+                            (false, true) => "Mic",
+                            (false, false) => "Mic blocked",
+                        };
+                        div()
+                            .id(("browser-media-pill", i))
+                            .h(px(30.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(if allowed {
+                                color("foreground")
+                            } else {
+                                color("blocked")
+                            })
+                            .hover(|s| s.bg(color("hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_media_permission(&origin, audio, video, !allowed, cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded(px(4.))
+                                    .bg(if allowed {
+                                        color("running")
+                                    } else {
+                                        color("blocked")
+                                    }),
+                            )
+                            .child(label)
+                    },
+                ))
                 .child({
                     let recording = self.recording.get();
                     div()
@@ -1452,6 +1795,45 @@ impl Render for Browser {
                         ),
                 )
             })
+            .when_some(
+                self.media_prompts.first().map(MediaPermission::prompt_label),
+                |el, prompt| {
+                    let answer = |id: &'static str, label: &'static str, allow: bool| {
+                        div()
+                            .id(id)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if allow { color("surface") } else { gpui::transparent_black() })
+                            .border_1()
+                            .border_color(if allow { color("border") } else { gpui::transparent_black() })
+                            .hover(|s| s.bg(color("hover")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.answer_media_permission(allow, cx);
+                            }))
+                            .child(label)
+                    };
+                    el.child(
+                        div()
+                            .id("browser-media-banner")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .bg(color("popover"))
+                            .border_b_1()
+                            .border_color(color("border"))
+                            .text_size(px(12.))
+                            .child(div().flex_1().min_w_0().child(prompt))
+                            .child(answer("browser-media-allow", "Allow", true))
+                            .child(answer("browser-media-deny", "Don't Allow", false)),
+                    )
+                },
+            )
             .when_some(self.auth.as_ref().map(Auth::prompt_label), |el, prompt| {
                 let field = |input: &Entity<InputState>| {
                     div()
@@ -1738,6 +2120,167 @@ mod tests {
         loaded.prune(|pane| pane == "p1");
         assert_eq!(loaded.openers.len(), 1);
         assert_eq!(loaded.openers.get("t1").map(String::as_str), Some("p1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_origin_normalization_and_per_capability_policy() {
+        use super::{MediaDecision, MediaPermissions, normalize_media_origin};
+
+        assert_eq!(
+            normalize_media_origin("https://JCVOLPE.ME:443/admin"),
+            Some("https://jcvolpe.me".into())
+        );
+        assert_eq!(
+            normalize_media_origin("http://127.0.0.1:3000/"),
+            Some("http://127.0.0.1:3000".into())
+        );
+        assert_eq!(
+            normalize_media_origin("http://app.localhost:8080/cam"),
+            Some("http://app.localhost:8080".into())
+        );
+        assert_eq!(
+            normalize_media_origin("http://[::1]:5173/"),
+            Some("http://[::1]:5173".into())
+        );
+        assert_eq!(normalize_media_origin("https://user:pass@example.com/"), None);
+        assert_eq!(normalize_media_origin("http://example.com/"), None);
+        assert_eq!(normalize_media_origin("file:///tmp/test.html"), None);
+
+        let dir = std::env::temp_dir().join(format!("herdr-media-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("media-permissions.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"https://meet.example.com|camera_and_microphone":true}"#).unwrap();
+
+        let mut perms = MediaPermissions::load_from(&path);
+        // Legacy combined key satisfies both camera and mic queries.
+        assert_eq!(
+            perms.evaluate("https://meet.example.com", false, true),
+            MediaDecision::Allow
+        );
+        assert_eq!(
+            perms.evaluate("https://meet.example.com", true, false),
+            MediaDecision::Allow
+        );
+        // Blocking camera migrates the legacy key while keeping microphone allowed.
+        perms.set("https://meet.example.com", false, true, false);
+        assert_eq!(
+            perms.site_state("https://meet.example.com"),
+            (Some(false), Some(true))
+        );
+        assert_eq!(
+            perms.evaluate("https://meet.example.com", true, true),
+            MediaDecision::Deny
+        );
+        assert_eq!(
+            perms.evaluate("https://meet.example.com", true, false),
+            MediaDecision::Allow
+        );
+
+        // Partial prompt: mic allowed + cam undecided -> only ask for camera.
+        perms.set("https://jcvolpe.me", true, false, true);
+        assert_eq!(
+            perms.evaluate("https://jcvolpe.me", true, true),
+            MediaDecision::Prompt {
+                audio: false,
+                video: true
+            }
+        );
+
+        perms.save();
+        let reloaded = MediaPermissions::load_from(&path);
+        assert_eq!(
+            reloaded.site_state("https://meet.example.com"),
+            (Some(false), Some(true))
+        );
+        assert_eq!(
+            reloaded.site_state("https://jcvolpe.me"),
+            (None, Some(true))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn inline_media_prompt_queues_persists_toggles_and_cancels_on_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_base::init);
+        let dir = std::env::temp_dir().join(format!("herdr-media-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("media-permissions.json");
+        cx.update(|cx| cx.set_global(super::MediaPermissions::load_from(&store)));
+
+        // Works for agent-profile panes too (e.g. human stepping in on an agent-opened verification tab).
+        let (browser, cx) = cx.add_window_view(|window, cx| {
+            super::Browser::new(
+                "browser-media",
+                &serde_json::json!({
+                    "url": "https://myaccount.google.com/embedded/verification",
+                    "profile": "agent"
+                }),
+                window,
+                cx,
+            )
+        });
+
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let make_req = |audio: bool, video: bool| {
+            let answers = answers.clone();
+            super::Event::MediaPermission(super::MediaPermission {
+                origin: "https://myaccount.google.com".into(),
+                audio,
+                video,
+                ask_audio: audio,
+                ask_video: video,
+                reply: Some(Box::new(move |allowed| answers.borrow_mut().push(allowed))),
+            })
+        };
+
+        // Two concurrent camera requests queue instead of canceling the first.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.event(make_req(false, true), window, cx);
+            browser.event(make_req(false, true), window, cx);
+            assert_eq!(browser.media_prompts.len(), 2);
+            assert_eq!(
+                browser.media_prompts[0].prompt_label(),
+                "Allow myaccount.google.com to use your camera?"
+            );
+            browser.answer_media_permission(true, cx);
+            assert!(browser.media_prompts.is_empty());
+            assert_eq!(
+                browser.active_media_pills(cx),
+                vec![("https://myaccount.google.com".into(), false, true, true)]
+            );
+        });
+        assert_eq!(*answers.borrow(), vec![true, true]);
+
+        // Toggling the toolbar pill flips camera to blocked and persists.
+        browser.update_in(cx, |browser, _window, cx| {
+            browser.toggle_media_permission("https://myaccount.google.com", false, true, false, cx);
+            assert_eq!(
+                browser.active_media_pills(cx),
+                vec![("https://myaccount.google.com".into(), false, true, false)]
+            );
+        });
+        assert_eq!(
+            super::MediaPermissions::load_from(&store)
+                .capability("https://myaccount.google.com", "camera"),
+            Some(false)
+        );
+
+        // Navigating to another host cancels an unanswered microphone prompt.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.event(make_req(true, false), window, cx);
+            assert_eq!(browser.media_prompts.len(), 1);
+            browser.event(
+                super::Event::Loading("https://example.com/other".into()),
+                window,
+                cx,
+            );
+            assert!(browser.media_prompts.is_empty());
+        });
+        assert_eq!(*answers.borrow(), vec![true, true, false]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
