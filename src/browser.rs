@@ -22,13 +22,15 @@ pub mod runtime;
 pub fn is_page_command(name: &str) -> bool {
     matches!(
         name,
-        "browser.snapshot"
+        "browser.frames"
+            | "browser.snapshot"
             | "browser.cdp"
             | "browser.read"
             | "browser.eval"
             | "browser.tools"
             | "browser.tool"
             | "browser.download"
+            | "browser.upload"
             | "browser.click"
             | "browser.type"
             | "browser.signin"

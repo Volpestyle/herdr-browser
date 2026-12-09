@@ -67,8 +67,7 @@ fn ffconcat_quote(path: &std::path::Path) -> String {
     path.display().to_string().replace('\'', "'\\''")
 }
 
-fn save_frame(recording: &mut Recording, params: &[u8], browser: Option<&mut Browser>) {
-    let Ok(frame) = serde_json::from_slice::<Value>(params) else { return };
+fn save_frame(recording: &mut Recording, frame: &Value, browser: Option<&mut Browser>) {
     if let Some(host) = browser.and_then(|b| b.host()) {
         let id = NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let ack = json!({"id":id,"method":"Page.screencastFrameAck","params":{"sessionId":frame["sessionId"]}});
@@ -183,36 +182,157 @@ const SETTLED: &str = r#"(() => {
 /// the last wheel; one aimed at another scroller inside that window is swallowed.
 const WHEEL_LATCH: Duration = Duration::from_millis(700);
 
+#[derive(Clone, Debug)]
+struct OopifSession {
+    session_id: String,
+    target_id: String,
+    url: String,
+    parent_session: Option<String>,
+    auto_attached: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FrameEntry {
+    id: String,
+    parent_id: Option<String>,
+    session_id: Option<String>,
+    url: String,
+    name: String,
+    is_main: bool,
+    is_target_root: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FrameTarget {
+    frame_id: String,
+    session_id: Option<String>,
+    is_main: bool,
+    is_target_root: bool,
+}
+
+impl FrameTarget {
+    fn session(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+}
+
 type Reply = async_channel::Sender<Result<Value, String>>;
+type DefaultContexts = Rc<RefCell<HashMap<(Option<String>, String), i64>>>;
 wrap_dev_tools_message_observer! {
-    struct Observer { pending: Rc<RefCell<HashMap<i32, Reply>>>, epoch: Rc<Cell<u64>>, recording: Rc<RefCell<Option<Recording>>> }
+    struct Observer {
+        pending: Rc<RefCell<HashMap<i32, Reply>>>,
+        epoch: Rc<Cell<u64>>,
+        recording: Rc<RefCell<Option<Recording>>>,
+        sessions: Rc<RefCell<HashMap<String, OopifSession>>>,
+        default_contexts: DefaultContexts,
+        auto_attached: Rc<Cell<bool>>,
+    }
     impl DevToolsMessageObserver {
-        fn on_dev_tools_method_result(&self, _browser: Option<&mut Browser>, id: i32, success: i32, result: Option<&[u8]>) {
-            if let Some(tx) = self.pending.borrow_mut().remove(&id) {
-                let value = serde_json::from_slice(result.unwrap_or(b"{}"));
-                let answer = match value {
-                    Ok(v) if success != 0 => Ok(v),
-                    Ok(v) => Err(format!("Chromium: {v}")),
-                    Err(e) => Err(format!("Invalid Chromium reply: {e}")),
-                };
-                let _ = tx.try_send(answer);
-            }
-        }
-        fn on_dev_tools_event(&self, browser: Option<&mut Browser>, method: Option<&CefString>, params: Option<&[u8]>) {
-            if method.is_some_and(|m| m.to_string() == "Page.screencastFrame") {
-                if let (Some(recording), Some(params)) = (self.recording.borrow_mut().as_mut(), params) {
-                    save_frame(recording, params, browser);
+        fn on_dev_tools_message(
+            &self,
+            browser: Option<&mut Browser>,
+            message: Option<&[u8]>,
+        ) -> std::os::raw::c_int {
+            let Some(bytes) = message else { return 0 };
+            let Ok(msg) = serde_json::from_slice::<Value>(bytes) else { return 0 };
+            let session = msg.get("sessionId").and_then(Value::as_str);
+
+            if let Some(id) = msg.get("id").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()) {
+                if let Some(tx) = self.pending.borrow_mut().remove(&id) {
+                    let answer = if let Some(err) = msg.get("error") {
+                        Err(format!("Chromium: {err}"))
+                    } else {
+                        Ok(msg.get("result").cloned().unwrap_or_else(|| json!({})))
+                    };
+                    let _ = tx.try_send(answer);
                 }
-                return;
+                return 1;
             }
-            if method.is_some_and(|m| matches!(m.to_string().as_str(),
-                "DOM.documentUpdated" | "DOM.childNodeInserted" | "DOM.childNodeRemoved" |
-                "DOM.attributeModified" | "DOM.attributeRemoved" | "DOM.characterDataModified" |
-                "DOM.shadowRootPushed" | "DOM.shadowRootPopped" | "DOM.distributedNodesUpdated")) {
-                self.epoch.set(self.epoch.get().wrapping_add(1));
+
+            let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                return 0;
+            };
+            let params = msg.get("params");
+            match method {
+                "Page.screencastFrame" if session.is_none() => {
+                    if let (Some(recording), Some(params)) = (self.recording.borrow_mut().as_mut(), params) {
+                        save_frame(recording, params, browser);
+                    }
+                }
+                "Target.attachedToTarget" => {
+                    if let Some(params) = params {
+                        let child_sid = params["sessionId"].as_str();
+                        let info = &params["targetInfo"];
+                        if let Some(child_sid) = child_sid
+                            && info["type"].as_str() == Some("iframe")
+                        {
+                            let target_id = info["targetId"].as_str().unwrap_or("").to_string();
+                            let url = info["url"].as_str().unwrap_or("").to_string();
+                            self.sessions.borrow_mut().insert(
+                                child_sid.to_string(),
+                                OopifSession {
+                                    session_id: child_sid.to_string(),
+                                    target_id,
+                                    url,
+                                    parent_session: session.map(str::to_string),
+                                    auto_attached: false,
+                                },
+                            );
+                        }
+                    }
+                }
+                "Target.detachedFromTarget" => {
+                    if let Some(child_sid) = params.and_then(|p| p["sessionId"].as_str()) {
+                        self.sessions.borrow_mut().remove(child_sid);
+                        self.default_contexts
+                            .borrow_mut()
+                            .retain(|(s, _), _| s.as_deref() != Some(child_sid));
+                    }
+                }
+                "Runtime.executionContextCreated" => {
+                    if let Some(ctx) = params.and_then(|p| p.get("context"))
+                        && ctx["auxData"]["isDefault"].as_bool() == Some(true)
+                        && let (Some(ctx_id), Some(frame_id)) = (
+                            ctx["id"].as_i64(),
+                            ctx["auxData"]["frameId"].as_str(),
+                        )
+                    {
+                        self.default_contexts
+                            .borrow_mut()
+                            .insert((session.map(str::to_string), frame_id.to_string()), ctx_id);
+                    }
+                }
+                "Runtime.executionContextDestroyed" => {
+                    if let Some(ctx_id) = params.and_then(|p| p["executionContextId"].as_i64()) {
+                        self.default_contexts
+                            .borrow_mut()
+                            .retain(|(s, _), id| !(s.as_deref() == session && *id == ctx_id));
+                    }
+                }
+                "Runtime.executionContextsCleared" => {
+                    self.default_contexts
+                        .borrow_mut()
+                        .retain(|(s, _), _| s.as_deref() != session);
+                }
+                "DOM.documentUpdated"
+                | "DOM.childNodeInserted"
+                | "DOM.childNodeRemoved"
+                | "DOM.attributeModified"
+                | "DOM.attributeRemoved"
+                | "DOM.characterDataModified"
+                | "DOM.shadowRootPushed"
+                | "DOM.shadowRootPopped"
+                | "DOM.distributedNodesUpdated" => {
+                    self.epoch.set(self.epoch.get().wrapping_add(1));
+                }
+                _ => {}
             }
+            1
         }
         fn on_dev_tools_agent_detached(&self, _browser: Option<&mut Browser>) {
+            self.sessions.borrow_mut().clear();
+            self.default_contexts.borrow_mut().clear();
+            self.auto_attached.set(false);
             for (_, tx) in self.pending.borrow_mut().drain() {
                 let _ = tx.try_send(Err("Browser closed or DevTools detached; snapshot again".into()));
             }
@@ -224,6 +344,7 @@ wrap_dev_tools_message_observer! {
 struct Snapshot {
     generation: u64,
     version: Value,
+    target: Option<FrameTarget>,
     refs: HashMap<String, i64>,
 }
 
@@ -232,6 +353,9 @@ pub struct Control {
     pending: Rc<RefCell<HashMap<i32, Reply>>>,
     next_id: Cell<i32>,
     epoch: Rc<Cell<u64>>,
+    sessions: Rc<RefCell<HashMap<String, OopifSession>>>,
+    default_contexts: DefaultContexts,
+    auto_attached: Rc<Cell<bool>>,
     _registration: Registration,
     snapshot: RefCell<Snapshot>,
     busy: Cell<bool>,
@@ -263,7 +387,17 @@ impl Control {
         let pending = Rc::new(RefCell::new(HashMap::new()));
         let epoch = Rc::new(Cell::new(0));
         let recording = Rc::new(RefCell::new(None));
-        let mut observer = Observer::new(pending.clone(), epoch.clone(), recording.clone());
+        let sessions = Rc::new(RefCell::new(HashMap::new()));
+        let default_contexts = Rc::new(RefCell::new(HashMap::new()));
+        let auto_attached = Rc::new(Cell::new(false));
+        let mut observer = Observer::new(
+            pending.clone(),
+            epoch.clone(),
+            recording.clone(),
+            sessions.clone(),
+            default_contexts.clone(),
+            auto_attached.clone(),
+        );
         let registration = host
             .add_dev_tools_message_observer(Some(&mut observer))
             .ok_or("Cannot observe Chromium")?;
@@ -271,6 +405,9 @@ impl Control {
             host,
             pending,
             epoch,
+            sessions,
+            default_contexts,
+            auto_attached,
             next_id: Cell::new(0),
             _registration: registration,
             snapshot: RefCell::new(Snapshot::default()),
@@ -310,17 +447,20 @@ impl Control {
         Some((id, target["type"] == "page"))
     }
 
-    async fn call(
+    async fn call_session(
         &self,
+        session: Option<&str>,
         method: &str,
         params: Value,
         executor: &BackgroundExecutor,
     ) -> Result<Value, String> {
-        self.call_within(method, params, Duration::from_secs(3), executor).await
+        self.call_session_within(session, method, params, Duration::from_secs(3), executor)
+            .await
     }
 
-    async fn call_within(
+    async fn call_session_within(
         &self,
+        session: Option<&str>,
         method: &str,
         params: Value,
         wait: Duration,
@@ -334,28 +474,308 @@ impl Control {
         self.next_id.set(id);
         let (tx, rx) = async_channel::bounded(1);
         self.pending.borrow_mut().insert(id, tx);
-        let message = serde_json::to_vec(&json!({"id":id,"method":method,"params":params}))
-            .map_err(|e| e.to_string())?;
+        let mut payload = json!({"id":id,"method":method,"params":params});
+        if let Some(sid) = session {
+            payload["sessionId"] = sid.into();
+        }
+        let message = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         if self.host.send_dev_tools_message(Some(&message)) == 0 {
             self.pending.borrow_mut().remove(&id);
             return Err("Chromium refused the command".into());
         }
-        let answer = rx
-            .recv()
-            .with_timeout(wait, executor)
-            .await;
+        let answer = rx.recv().with_timeout(wait, executor).await;
         self.pending.borrow_mut().remove(&id);
         answer
             .map_err(|_| "Chromium command timed out; its outcome may be uncertain".to_string())?
             .map_err(|_| "Chromium observer closed".to_string())?
     }
 
-    async fn arm_eval_pointer(&self, ex: &BackgroundExecutor) -> bool {
-        let Ok(context) = self.context_within(Duration::from_millis(500), ex).await else {
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        executor: &BackgroundExecutor,
+    ) -> Result<Value, String> {
+        self.call_session(None, method, params, executor).await
+    }
+
+    async fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+        executor: &BackgroundExecutor,
+    ) -> Result<Value, String> {
+        self.call_session_within(None, method, params, wait, executor)
+            .await
+    }
+
+    async fn sync_sessions(&self, ex: &BackgroundExecutor) -> Result<(), String> {
+        if !self.auto_attached.get() {
+            self.call_session(
+                None,
+                "Target.setAutoAttach",
+                json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+                ex,
+            )
+            .await?;
+            self.auto_attached.set(true);
+        }
+        // Enable auto-attach on newly discovered OOPIF sessions so nested cross-origin iframes attach too.
+        loop {
+            let pending_sids: Vec<String> = self
+                .sessions
+                .borrow()
+                .values()
+                .filter(|s| !s.auto_attached)
+                .map(|s| s.session_id.clone())
+                .collect();
+            if pending_sids.is_empty() {
+                break;
+            }
+            for sid in pending_sids {
+                if let Some(entry) = self.sessions.borrow_mut().get_mut(&sid) {
+                    entry.auto_attached = true;
+                }
+                let _ = self
+                    .call_session_within(
+                        Some(&sid),
+                        "Target.setAutoAttach",
+                        json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+                        Duration::from_secs(2),
+                        ex,
+                    )
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn main_frame(&self, ex: &BackgroundExecutor) -> Result<FrameTarget, String> {
+        let tree = self.call("Page.getFrameTree", json!({}), ex).await?;
+        let frame_id = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .ok_or("No main frame")?
+            .to_string();
+        Ok(FrameTarget {
+            frame_id,
+            session_id: None,
+            is_main: true,
+            is_target_root: true,
+        })
+    }
+
+    async fn list_frames(&self, ex: &BackgroundExecutor) -> Result<Vec<FrameEntry>, String> {
+        self.sync_sessions(ex).await?;
+        let main_tree = self.call("Page.getFrameTree", json!({}), ex).await?;
+        let mut main_entries = Vec::new();
+        collect_frame_tree(&main_tree["frameTree"], None, true, true, &mut main_entries);
+
+        let attached: Vec<OopifSession> = self.sessions.borrow().values().cloned().collect();
+        let mut oopif_trees = Vec::new();
+        for oopif in attached {
+            let Ok(tree) = self
+                .call_session_within(
+                    Some(&oopif.session_id),
+                    "Page.getFrameTree",
+                    json!({}),
+                    Duration::from_secs(2),
+                    ex,
+                )
+                .await
+            else {
+                continue;
+            };
+            let mut entries = Vec::new();
+            collect_frame_tree(
+                &tree["frameTree"],
+                Some(&oopif.session_id),
+                false,
+                true,
+                &mut entries,
+            );
+            oopif_trees.push((oopif.target_id, oopif.url, entries));
+        }
+        Ok(merge_frame_entries(main_entries, oopif_trees))
+    }
+
+    async fn resolve_frame(&self, args: &Value, ex: &BackgroundExecutor) -> Result<FrameTarget, String> {
+        match args.get("frame") {
+            None | Some(Value::Null) => self.main_frame(ex).await,
+            Some(Value::String(query)) if !query.trim().is_empty() => {
+                let frames = self.list_frames(ex).await?;
+                let matched = resolve_frame_query(&frames, query)?;
+                Ok(FrameTarget {
+                    frame_id: matched.id.clone(),
+                    session_id: matched.session_id.clone(),
+                    is_main: matched.is_main,
+                    is_target_root: matched.is_target_root,
+                })
+            }
+            _ => Err("frame must be a non-empty string (frame id, name, or URL substring)".into()),
+        }
+    }
+
+    async fn scroll_ancestor_frames(
+        &self,
+        target: &FrameTarget,
+        ex: &BackgroundExecutor,
+    ) -> Result<(), String> {
+        let mut chain = Vec::new();
+        let mut current = target.session_id.clone();
+        for _ in 0..16 {
+            let Some(sid) = current else { break };
+            let (owner_frame_id, parent_session) = {
+                let sessions = self.sessions.borrow();
+                let Some(info) = sessions.get(&sid) else {
+                    return Err("Target iframe detached; run browser.frames again".into());
+                };
+                (info.target_id.clone(), info.parent_session.clone())
+            };
+            chain.push((owner_frame_id, parent_session.clone()));
+            current = parent_session;
+        }
+        // Scroll outermost iframe into view first so inner iframes get valid layout boxes.
+        for (owner_frame_id, parent_session) in chain.into_iter().rev() {
+            let _ = self
+                .call_session(parent_session.as_deref(), "DOM.enable", json!({}), ex)
+                .await;
+            let owner = self
+                .call_session(
+                    parent_session.as_deref(),
+                    "DOM.getFrameOwner",
+                    json!({"frameId": owner_frame_id}),
+                    ex,
+                )
+                .await
+                .map_err(|_| "Target iframe is no longer attached; run browser.frames again".to_string())?;
+            if let Some(owner_node) = owner["backendNodeId"].as_i64() {
+                let _ = self
+                    .call_session(
+                        parent_session.as_deref(),
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({"backendNodeId": owner_node}),
+                        ex,
+                    )
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn frame_viewport_offset(
+        &self,
+        target: &FrameTarget,
+        ex: &BackgroundExecutor,
+    ) -> Result<(f64, f64), String> {
+        let mut dx = 0.0;
+        let mut dy = 0.0;
+        let mut current = target.session_id.clone();
+        for _ in 0..16 {
+            let Some(sid) = current else { break };
+            let (owner_frame_id, parent_session) = {
+                let sessions = self.sessions.borrow();
+                let Some(info) = sessions.get(&sid) else {
+                    return Err("Target iframe detached; run browser.frames again".into());
+                };
+                (info.target_id.clone(), info.parent_session.clone())
+            };
+            let _ = self
+                .call_session(parent_session.as_deref(), "DOM.enable", json!({}), ex)
+                .await;
+            let owner = self
+                .call_session(
+                    parent_session.as_deref(),
+                    "DOM.getFrameOwner",
+                    json!({"frameId": owner_frame_id}),
+                    ex,
+                )
+                .await
+                .map_err(|_| "Target iframe is no longer attached; run browser.frames again".to_string())?;
+            let owner_node = owner["backendNodeId"]
+                .as_i64()
+                .ok_or("Target iframe has no owner element")?;
+            // Resolve the <iframe> in its owning frame and measure its content-box
+            // origin (inside border and padding) in viewport CSS pixels, matching
+            // Input.dispatchMouseEvent even after scrolling or with non-zero border/padding.
+            let resolved = self
+                .call_session(
+                    parent_session.as_deref(),
+                    "DOM.resolveNode",
+                    json!({"backendNodeId": owner_node}),
+                    ex,
+                )
+                .await
+                .map_err(|_| "Target iframe has no visible box".to_string())?;
+            let object_id = resolved["object"]["objectId"]
+                .as_str()
+                .ok_or("Target iframe has no visible box")?;
+            let measured = self
+                .call_session(
+                    parent_session.as_deref(),
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": object_id,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                        "functionDeclaration": r#"async function() {
+                            if (!document.hidden) {
+                                await new Promise((resolve) => {
+                                    const timer = setTimeout(resolve, 50);
+                                    requestAnimationFrame(() => requestAnimationFrame(() => {
+                                        clearTimeout(timer);
+                                        resolve();
+                                    }));
+                                });
+                            }
+                            let ox = 0, oy = 0, el = this;
+                            while (el) {
+                                const r = el.getBoundingClientRect();
+                                if (!Number.isFinite(r.left) || !Number.isFinite(r.top)) return null;
+                                const win = el.ownerDocument?.defaultView || window;
+                                const s = win.getComputedStyle(el);
+                                ox += r.left + (parseFloat(s.borderLeftWidth) || 0) + (parseFloat(s.paddingLeft) || 0);
+                                oy += r.top + (parseFloat(s.borderTopWidth) || 0) + (parseFloat(s.paddingTop) || 0);
+                                el = win.frameElement || null;
+                            }
+                            return [ox, oy];
+                        }"#,
+                    }),
+                    ex,
+                )
+                .await;
+            let _ = self
+                .call_session(
+                    parent_session.as_deref(),
+                    "Runtime.releaseObject",
+                    json!({"objectId": object_id}),
+                    ex,
+                )
+                .await;
+            let val = measured?;
+            let arr = val["result"]["value"]
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or("Target iframe has no visible box")?;
+            let ox = arr[0].as_f64().ok_or("Invalid iframe box")?;
+            let oy = arr[1].as_f64().ok_or("Invalid iframe box")?;
+            dx += ox;
+            dy += oy;
+            current = parent_session;
+        }
+        Ok((dx, dy))
+    }
+
+    async fn arm_eval_pointer_in(&self, target: &FrameTarget, ex: &BackgroundExecutor) -> bool {
+        let Ok(context) = self
+            .context_for_within(target, Duration::from_millis(500), ex)
+            .await
+        else {
             return false;
         };
         let Ok(value) = self
-            .call_within(
+            .call_session_within(
+                target.session(),
                 "Runtime.evaluate",
                 json!({"expression":EVAL_POINTER_ARM,"contextId":context,"returnByValue":true}),
                 Duration::from_millis(500),
@@ -368,17 +788,22 @@ impl Control {
         value.get("exceptionDetails").is_none() && value["result"]["value"] == true
     }
 
-    async fn finish_eval_pointer(
+    async fn finish_eval_pointer_in(
         &self,
+        target: &FrameTarget,
         armed: bool,
         ex: &BackgroundExecutor,
     ) -> Option<((f64, f64), [f64; 4], PointerAction)> {
         if !armed {
             return None;
         }
-        let context = self.context_within(Duration::from_millis(500), ex).await.ok()?;
+        let context = self
+            .context_for_within(target, Duration::from_millis(500), ex)
+            .await
+            .ok()?;
         let value = self
-            .call_within(
+            .call_session_within(
+                target.session(),
                 "Runtime.evaluate",
                 json!({"expression":EVAL_POINTER_STOP,"contextId":context,"returnByValue":true}),
                 Duration::from_millis(500),
@@ -389,7 +814,78 @@ impl Control {
         if value.get("exceptionDetails").is_some() {
             return None;
         }
-        parse_eval_pointer_target(&value["result"]["value"])
+        let ((x, y), rect, action) = parse_eval_pointer_target(&value["result"]["value"])?;
+        let (ox, oy) = if target.is_main {
+            (0.0, 0.0)
+        } else {
+            self.frame_viewport_offset(target, ex).await.unwrap_or((0.0, 0.0))
+        };
+        Some((
+            (x + ox, y + oy),
+            [rect[0] + ox, rect[1] + oy, rect[2], rect[3]],
+            action,
+        ))
+    }
+
+    async fn context_for_within(
+        &self,
+        target: &FrameTarget,
+        wait: Duration,
+        ex: &BackgroundExecutor,
+    ) -> Result<i64, String> {
+        let world = self
+            .call_session_within(
+                target.session(),
+                "Page.createIsolatedWorld",
+                json!({"frameId": target.frame_id, "worldName": "herdr-agent-control"}),
+                wait,
+                ex,
+            )
+            .await?;
+        world["executionContextId"]
+            .as_i64()
+            .ok_or("No isolated page context".into())
+    }
+
+    async fn context_for(
+        &self,
+        target: &FrameTarget,
+        ex: &BackgroundExecutor,
+    ) -> Result<i64, String> {
+        self.context_for_within(target, Duration::from_secs(3), ex)
+            .await
+    }
+
+    async fn default_context_for(
+        &self,
+        target: &FrameTarget,
+        ex: &BackgroundExecutor,
+    ) -> Result<Option<i64>, String> {
+        if target.is_target_root {
+            return Ok(None);
+        }
+        let key = (target.session_id.clone(), target.frame_id.clone());
+        if let Some(id) = self.default_contexts.borrow().get(&key).copied() {
+            return Ok(Some(id));
+        }
+        let _ = self
+            .call_session(target.session(), "Runtime.enable", json!({}), ex)
+            .await;
+        if let Some(id) = self.default_contexts.borrow().get(&key).copied() {
+            return Ok(Some(id));
+        }
+        // Re-enabling forces Chromium to emit executionContextCreated for existing frames.
+        let _ = self
+            .call_session(target.session(), "Runtime.disable", json!({}), ex)
+            .await;
+        self.call_session(target.session(), "Runtime.enable", json!({}), ex)
+            .await?;
+        self.default_contexts
+            .borrow()
+            .get(&key)
+            .copied()
+            .map(Some)
+            .ok_or_else(|| "Could not find execution context for child frame".into())
     }
 
     async fn context_within(&self, wait: Duration, ex: &BackgroundExecutor) -> Result<i64, String> {
@@ -414,6 +910,27 @@ impl Control {
         self.context_within(Duration::from_secs(3), ex).await
     }
 
+    async fn evaluate_in(
+        &self,
+        target: &FrameTarget,
+        expression: &str,
+        ex: &BackgroundExecutor,
+    ) -> Result<Value, String> {
+        let context = self.context_for(target, ex).await?;
+        let value = self
+            .call_session(
+                target.session(),
+                "Runtime.evaluate",
+                json!({"expression":expression,"contextId":context,"returnByValue":true}),
+                ex,
+            )
+            .await?;
+        if value.get("exceptionDetails").is_some() {
+            return Err("Page changed or script failed; snapshot again".into());
+        }
+        Ok(value["result"]["value"].clone())
+    }
+
     async fn evaluate(&self, expression: &str, ex: &BackgroundExecutor) -> Result<Value, String> {
         let context = self.context(ex).await?;
         let value = self
@@ -429,9 +946,13 @@ impl Control {
         Ok(value["result"]["value"].clone())
     }
 
-    async fn version(&self, ex: &BackgroundExecutor) -> Result<Value, String> {
-        let context = self.context(ex).await?;
-        let v = self.call("Runtime.evaluate", json!({"contextId":context,"returnByValue":true,"expression":r#"(() => {
+    async fn version_in(&self, target: &FrameTarget, ex: &BackgroundExecutor) -> Result<Value, String> {
+        let context = self.context_for(target, ex).await?;
+        let v = self
+            .call_session(
+                target.session(),
+                "Runtime.evaluate",
+                json!({"contextId":context,"returnByValue":true,"expression":r#"(() => {
             if (!globalThis.herdrVersion) {
                 const state = globalThis.herdrVersion = {epoch: 0};
                 state.observer = new MutationObserver(() => state.epoch++);
@@ -440,75 +961,115 @@ impl Control {
                 document.addEventListener('change', () => state.epoch++, true);
             }
             return {epoch:herdrVersion.epoch, url:location.href, title:document.title};
-        })()"#}), ex).await?;
+        })()"#}),
+                ex,
+            )
+            .await?;
         if v.get("exceptionDetails").is_some() {
             return Err("Page changed; snapshot again".into());
         }
         Ok(json!({"context":context,"page":v["result"]["value"],"dom_epoch":self.epoch.get()}))
     }
 
-    async fn node(&self, args: &Value, ex: &BackgroundExecutor) -> Result<i64, String> {
+    async fn version(&self, ex: &BackgroundExecutor) -> Result<Value, String> {
+        let main = self.main_frame(ex).await?;
+        self.version_in(&main, ex).await
+    }
+
+    async fn node(&self, args: &Value, ex: &BackgroundExecutor) -> Result<(i64, FrameTarget), String> {
         let Some(reference) = args.get("ref").and_then(Value::as_str) else {
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or("Pass ref (from a snapshot) or name")?;
             let role = args.get("role").and_then(Value::as_str);
-            return self.find(name, role, args.get("nth").and_then(Value::as_u64), ex).await;
+            let target = self.resolve_frame(args, ex).await?;
+            let id = self
+                .find_in(&target, name, role, args.get("nth").and_then(Value::as_u64), ex)
+                .await?;
+            return Ok((id, target));
         };
-        let (id, url) = {
+        let (id, url, target) = {
             let s = self.snapshot.borrow();
-            (
-                *s.refs
-                    .get(reference)
-                    .ok_or("Unknown or stale ref; snapshot again")?,
-                s.version["page"]["url"].clone(),
-            )
+            let id = *s
+                .refs
+                .get(reference)
+                .ok_or("Unknown or stale ref; snapshot again")?;
+            let target = s
+                .target
+                .clone()
+                .ok_or("Unknown or stale ref; snapshot again")?;
+            (id, s.version["page"]["url"].clone(), target)
         };
-        if self.version(ex).await?["page"]["url"] != url {
+        if args.get("frame").is_some_and(|v| !v.is_null()) {
+            let requested = self.resolve_frame(args, ex).await?;
+            if requested.frame_id != target.frame_id {
+                return Err("Ref belongs to a different frame; snapshot that frame first".into());
+            }
+        }
+        if self.version_in(&target, ex).await?["page"]["url"] != url {
             return Err("Page navigated; snapshot again".into());
         }
-        self.connected(id, ex).await?;
-        Ok(id)
+        self.connected_in(&target, id, ex).await?;
+        Ok((id, target))
     }
 
-    async fn connected(&self, node: i64, ex: &BackgroundExecutor) -> Result<(), String> {
-        let target = self
-            .call(
+    async fn connected_in(
+        &self,
+        target: &FrameTarget,
+        node: i64,
+        ex: &BackgroundExecutor,
+    ) -> Result<(), String> {
+        let resolved = self
+            .call_session(
+                target.session(),
                 "DOM.resolveNode",
-                json!({"backendNodeId":node,"executionContextId":self.context(ex).await?}),
+                json!({"backendNodeId":node,"executionContextId":self.context_for(target, ex).await?}),
                 ex,
             )
             .await
             .map_err(|_| "Element disappeared; snapshot again")?;
-        let object = target["object"]["objectId"]
+        let object = resolved["object"]["objectId"]
             .as_str()
             .ok_or("Element disappeared; snapshot again")?;
         let live = self
-            .call(
+            .call_session(
+                target.session(),
                 "Runtime.callFunctionOn",
                 json!({"objectId":object,"functionDeclaration":"function() { return this.isConnected; }","returnByValue":true}),
                 ex,
             )
             .await?;
-        self.call("Runtime.releaseObject", json!({"objectId":object}), ex)
-            .await?;
+        self.call_session(
+            target.session(),
+            "Runtime.releaseObject",
+            json!({"objectId":object}),
+            ex,
+        )
+        .await?;
         if live["result"]["value"] != true {
             return Err("Element disappeared; snapshot again".into());
         }
         Ok(())
     }
 
-    async fn find(
+    async fn find_in(
         &self,
+        target: &FrameTarget,
         name: &str,
         role: Option<&str>,
         nth: Option<u64>,
         ex: &BackgroundExecutor,
     ) -> Result<i64, String> {
-        self.call("Accessibility.enable", json!({}), ex).await?;
+        self.call_session(target.session(), "Accessibility.enable", json!({}), ex)
+            .await?;
+        let ax_params = if target.is_target_root {
+            json!({})
+        } else {
+            json!({"frameId": target.frame_id})
+        };
         let tree = self
-            .call("Accessibility.getFullAXTree", json!({}), ex)
+            .call_session(target.session(), "Accessibility.getFullAXTree", ax_params, ex)
             .await?;
         let want = name.trim();
         let matches: Vec<(&str, i64)> = tree["nodes"]
@@ -540,9 +1101,19 @@ impl Control {
         }
     }
 
-    async fn field(&self, node: i64, ex: &BackgroundExecutor) -> Result<(), String> {
+    async fn field_in(
+        &self,
+        target: &FrameTarget,
+        node: i64,
+        ex: &BackgroundExecutor,
+    ) -> Result<(), String> {
         let v = self
-            .call("DOM.describeNode", json!({"backendNodeId":node}), ex)
+            .call_session(
+                target.session(),
+                "DOM.describeNode",
+                json!({"backendNodeId":node}),
+                ex,
+            )
             .await?;
         let attrs = v["node"]["attributes"]
             .as_array()
@@ -564,19 +1135,26 @@ impl Control {
         Ok(())
     }
 
-    async fn editable_target(&self, node: i64, ex: &BackgroundExecutor) -> Result<(), String> {
-        let target = self
-            .call(
+    async fn editable_target_in(
+        &self,
+        target: &FrameTarget,
+        node: i64,
+        ex: &BackgroundExecutor,
+    ) -> Result<(), String> {
+        let resolved = self
+            .call_session(
+                target.session(),
                 "DOM.resolveNode",
-                json!({"backendNodeId":node,"executionContextId":self.context(ex).await?}),
+                json!({"backendNodeId":node,"executionContextId":self.context_for(target, ex).await?}),
                 ex,
             )
             .await?;
-        let object = target["object"]["objectId"]
+        let object = resolved["object"]["objectId"]
             .as_str()
             .ok_or("Element disappeared; snapshot again")?;
         let result = self
-            .call(
+            .call_session(
+                target.session(),
                 "Runtime.callFunctionOn",
                 json!({"objectId":object,"functionDeclaration":r#"function() {
             let e = document.activeElement;
@@ -588,8 +1166,13 @@ impl Control {
                 ex,
             )
             .await?;
-        self.call("Runtime.releaseObject", json!({"objectId":object}), ex)
-            .await?;
+        self.call_session(
+            target.session(),
+            "Runtime.releaseObject",
+            json!({"objectId":object}),
+            ex,
+        )
+        .await?;
         if result["result"]["value"] != true {
             return Err(
                 "Target must remain the focused editable non-password field; snapshot again".into(),
@@ -598,19 +1181,29 @@ impl Control {
         Ok(())
     }
 
-    async fn point_and_rect(
+    async fn point_and_rect_in(
         &self,
+        target: &FrameTarget,
         node: i64,
         ex: &BackgroundExecutor,
-    ) -> Result<((f64, f64), Option<[f64; 4]>), String> {
-        self.call(
+    ) -> Result<((f64, f64), Option<[f64; 4]>, (f64, f64)), String> {
+        if target.session_id.is_some() {
+            self.scroll_ancestor_frames(target, ex).await?;
+        }
+        self.call_session(
+            target.session(),
             "DOM.scrollIntoViewIfNeeded",
             json!({"backendNodeId":node}),
             ex,
         )
         .await?;
         let boxes = self
-            .call("DOM.getContentQuads", json!({"backendNodeId":node}), ex)
+            .call_session(
+                target.session(),
+                "DOM.getContentQuads",
+                json!({"backendNodeId":node}),
+                ex,
+            )
             .await?;
         let q = boxes["quads"][0]
             .as_array()
@@ -632,17 +1225,28 @@ impl Control {
             max_x = max_x.max(px);
             max_y = max_y.max(py);
         }
-        let rect = (min_x.is_finite()
+        let local_pos = (x / 4., y / 4.);
+        let (ox, oy) = if target.session_id.is_some() {
+            self.frame_viewport_offset(target, ex).await?
+        } else {
+            (0., 0.)
+        };
+        let top_rect = (min_x.is_finite()
             && min_y.is_finite()
             && max_x > min_x
             && max_y > min_y)
-            .then_some([min_x, min_y, max_x - min_x, max_y - min_y]);
-        Ok(((x / 4., y / 4.), rect))
+            .then_some([min_x + ox, min_y + oy, max_x - min_x, max_y - min_y]);
+        Ok(((local_pos.0 + ox, local_pos.1 + oy), top_rect, local_pos))
     }
 
-    async fn active_element_target(&self, ex: &BackgroundExecutor) -> Option<((f64, f64), [f64; 4])> {
+    async fn active_element_target_in(
+        &self,
+        target: &FrameTarget,
+        ex: &BackgroundExecutor,
+    ) -> Option<((f64, f64), [f64; 4])> {
         let val = self
-            .evaluate(
+            .evaluate_in(
+                target,
                 "(() => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; if (!e || e === document.body || e === document.documentElement) return null; const r = e.getBoundingClientRect(); return (r.width >= 1 && r.height >= 1) ? [r.left, r.top, r.width, r.height] : null; })()",
                 ex,
             )
@@ -652,9 +1256,14 @@ impl Control {
         if arr.len() != 4 {
             return None;
         }
+        let (ox, oy) = if target.session_id.is_some() {
+            self.frame_viewport_offset(target, ex).await.unwrap_or((0., 0.))
+        } else {
+            (0., 0.)
+        };
         let rect = [
-            arr[0].as_f64()?,
-            arr[1].as_f64()?,
+            arr[0].as_f64()? + ox,
+            arr[1].as_f64()? + oy,
             arr[2].as_f64()?,
             arr[3].as_f64()?,
         ];
@@ -664,44 +1273,71 @@ impl Control {
         Some(((rect[0] + rect[2] / 2., rect[1] + rect[3] / 2.), rect))
     }
 
-    async fn click(&self, node: i64, ex: &BackgroundExecutor) -> Result<(), String> {
-        let ((x, y), rect) = self.point_and_rect(node, ex).await?;
+    async fn click_in(
+        &self,
+        target: &FrameTarget,
+        node: i64,
+        ex: &BackgroundExecutor,
+    ) -> Result<(), String> {
+        let ((top_x, top_y), top_rect, (local_x, local_y)) =
+            self.point_and_rect_in(target, node, ex).await?;
         // Hit-test after scrolling; never click a covering element by accident.
         let hit = self
-            .call(
+            .call_session(
+                target.session(),
                 "DOM.getNodeForLocation",
-                json!({"x":x as i64,"y":y as i64}),
+                json!({"x": local_x as i64, "y": local_y as i64}),
                 ex,
             )
             .await?;
-        let target = self
-            .call(
+        let ctx = self.context_for(target, ex).await?;
+        let resolved = self
+            .call_session(
+                target.session(),
                 "DOM.resolveNode",
-                json!({"backendNodeId":node,"executionContextId":self.context(ex).await?}),
+                json!({"backendNodeId":node,"executionContextId":ctx}),
                 ex,
             )
             .await?;
-        let object = target["object"]["objectId"]
+        let object = resolved["object"]["objectId"]
             .as_str()
             .ok_or("Element disappeared; snapshot again")?;
         let hit_node = hit["backendNodeId"]
             .as_i64()
             .ok_or("Element is not visible")?;
         let hit_object = self
-            .call(
+            .call_session(
+                target.session(),
                 "DOM.resolveNode",
-                json!({"backendNodeId":hit_node,"executionContextId":self.context(ex).await?}),
+                json!({"backendNodeId":hit_node,"executionContextId":ctx}),
                 ex,
             )
             .await?;
         let object_id = hit_object["object"]["objectId"]
             .as_str()
             .ok_or("Element disappeared")?;
-        let contains = self.call("Runtime.callFunctionOn", json!({"objectId":object,"functionDeclaration":"function(other) { return this === other || this.contains(other); }","arguments":[{"objectId":object_id}],"returnByValue":true}), ex).await?;
-        self.call("Runtime.releaseObject", json!({"objectId":object}), ex)
+        let contains = self
+            .call_session(
+                target.session(),
+                "Runtime.callFunctionOn",
+                json!({"objectId":object,"functionDeclaration":"function(other) { return this === other || this.contains(other); }","arguments":[{"objectId":object_id}],"returnByValue":true}),
+                ex,
+            )
             .await?;
-        self.call("Runtime.releaseObject", json!({"objectId":object_id}), ex)
-            .await?;
+        self.call_session(
+            target.session(),
+            "Runtime.releaseObject",
+            json!({"objectId":object}),
+            ex,
+        )
+        .await?;
+        self.call_session(
+            target.session(),
+            "Runtime.releaseObject",
+            json!({"objectId":object_id}),
+            ex,
+        )
+        .await?;
         if contains["result"]["value"] != true {
             return Err("Element is covered; snapshot again".into());
         }
@@ -710,16 +1346,20 @@ impl Control {
             && let Some(bytes) = (self.cursor)(caller.as_deref())
         {
             let svg = String::from_utf8_lossy(&bytes).into_owned();
-            let expression = format!("globalThis.__herdrRecordAs?.({}, {})", json!(caller.as_deref().unwrap_or_default()), json!(svg));
+            let expression = format!(
+                "globalThis.__herdrRecordAs?.({}, {})",
+                json!(caller.as_deref().unwrap_or_default()),
+                json!(svg)
+            );
             let _ = self.evaluate(&expression, ex).await;
         }
-        if self.emit_pointer(Some((x, y)), rect, PointerAction::Click) {
+        if self.emit_pointer(Some((top_x, top_y)), top_rect, PointerAction::Click) {
             ex.timer(Duration::from_millis(350)).await;
         }
         for kind in ["mousePressed", "mouseReleased"] {
             self.call(
                 "Input.dispatchMouseEvent",
-                json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1}),
+                json!({"type":kind,"x":top_x,"y":top_y,"button":"left","clickCount":1}),
                 ex,
             )
             .await?;
@@ -727,24 +1367,39 @@ impl Control {
         Ok(())
     }
 
-    /// Wheels at `point` (default: the middle of the viewport, which is over the
+    async fn click(&self, node: i64, ex: &BackgroundExecutor) -> Result<(), String> {
+        let main = self.main_frame(ex).await?;
+        self.click_in(&main, node, ex).await
+    }
+
+    /// Wheels at `point` (default: the middle of the frame's viewport, which is over the
     /// content on pages with fixed chrome at the edges) and reports what moved.
-    async fn wheel(
+    async fn wheel_in(
         &self,
-        point: Option<(f64, f64)>,
-        rect: Option<[f64; 4]>,
+        target: &FrameTarget,
+        local_point: Option<(f64, f64)>,
+        top_rect: Option<[f64; 4]>,
         dx: f64,
         dy: f64,
         via: Option<&str>,
         ex: &BackgroundExecutor,
     ) -> Result<Value, String> {
-        let point = point.map_or(Value::Null, |(x, y)| json!([x, y]));
+        if target.session_id.is_some() {
+            self.scroll_ancestor_frames(target, ex).await?;
+        }
+        let point = local_point.map_or(Value::Null, |(x, y)| json!([x, y]));
         let script = format!("{SCROLL_STATE}\n{}", SCROLLERS.replace("__POINT__", &point.to_string()));
-        let before = self.evaluate(&script, ex).await?;
-        let (x, y) = (
+        let before = self.evaluate_in(target, &script, ex).await?;
+        let (local_x, local_y) = (
             before["at"][0].as_f64().ok_or("Page has no viewport")?,
             before["at"][1].as_f64().ok_or("Page has no viewport")?,
         );
+        let (ox, oy) = if target.session_id.is_some() {
+            self.frame_viewport_offset(target, ex).await?
+        } else {
+            (0., 0.)
+        };
+        let (x, y) = (local_x + ox, local_y + oy);
         let caller = self.caller.borrow().clone();
         if self.recording.borrow().is_some()
             && let Some(bytes) = (self.cursor)(caller.as_deref())
@@ -753,12 +1408,12 @@ impl Control {
             let expression = format!("globalThis.__herdrRecordAs?.({}, {})", json!(caller.as_deref().unwrap_or_default()), json!(svg));
             let _ = self.evaluate(&expression, ex).await;
         }
-        self.emit_pointer(Some((x, y)), rect, PointerAction::Scroll);
+        self.emit_pointer(Some((x, y)), top_rect, PointerAction::Scroll);
         // Unasked, a page Chromium is not rendering gets the script: a wheel would stall there.
         let script = via.map_or(before["hidden"] == true, |via| via == "script");
         if script && before["frame"] != true {
             let source = SCRIPT_SCROLL.replace("__DELTA__", &json!([dx, dy]).to_string());
-            let after = self.evaluate(&source, ex).await?;
+            let after = self.evaluate_in(target, &source, ex).await?;
             let mut report = scroll_report(&before["state"], &after, dx, dy);
             report["via"] = "script".into();
             return Ok(report);
@@ -798,7 +1453,7 @@ impl Control {
         let started = Instant::now();
         loop {
             ex.timer(Duration::from_millis(50)).await;
-            let Ok(now) = self.evaluate("globalThis.herdrScrollState?.() ?? null", ex).await else {
+            let Ok(now) = self.evaluate_in(target, "globalThis.herdrScrollState?.() ?? null", ex).await else {
                 return Ok(json!({"ok":true,"measured":false}));
             };
             let waited = started.elapsed();
@@ -876,12 +1531,30 @@ impl Control {
         Ok(json!({"recording":false,"dir":dir,"video":dir.join("raw.mp4"),"frames":frames,"encoding":true}))
     }
 
-    async fn press(&self, key: &str, ex: &BackgroundExecutor) -> Result<(), String> {
-        if self.evaluate("(() => { let e=document.activeElement; while(e?.shadowRoot?.activeElement) e=e.shadowRoot.activeElement; return !!e?.matches('input[type=password],iframe,frame,object,embed'); })()", ex).await? == true {
+    async fn press_in(
+        &self,
+        target: &FrameTarget,
+        key: &str,
+        ex: &BackgroundExecutor,
+    ) -> Result<(), String> {
+        let refused_selector = if target.is_main {
+            "input[type=password],iframe,frame,object,embed"
+        } else {
+            "input[type=password]"
+        };
+        let check = format!(
+            "(() => {{ let e=document.activeElement; while(e?.shadowRoot?.activeElement) e=e.shadowRoot.activeElement; return !!e?.matches({refused_selector:?}); }})()"
+        );
+        if self.evaluate_in(target, &check, ex).await? == true {
             return Err("Password fields are refused; use browser.signin".into());
         }
+        let ax_params = if target.is_target_root {
+            json!({})
+        } else {
+            json!({"frameId": target.frame_id})
+        };
         let tree = self
-            .call("Accessibility.getFullAXTree", json!({}), ex)
+            .call_session(target.session(), "Accessibility.getFullAXTree", ax_params, ex)
             .await?;
         if let Some(nodes) = tree["nodes"].as_array() {
             for node in nodes {
@@ -892,12 +1565,153 @@ impl Control {
                 });
                 if focused {
                     if let Some(id) = node["backendDOMNodeId"].as_i64() {
-                        self.field(id, ex).await?;
+                        self.field_in(target, id, ex).await?;
                     }
                 }
             }
         }
         self.send_key(key, ex).await
+    }
+
+    async fn find_file_input_in(
+        &self,
+        target: &FrameTarget,
+        selector: &str,
+        nth: Option<u64>,
+        ex: &BackgroundExecutor,
+    ) -> Result<i64, String> {
+        self.call_session(target.session(), "DOM.enable", json!({}), ex)
+            .await?;
+        let context = self.context_for(target, ex).await?;
+        let expr = format!(
+            r#"(() => {{
+                const sel = {sel};
+                const out = [];
+                const seen = new Set();
+                const walk = (root) => {{
+                    for (const el of root.querySelectorAll(sel)) {{
+                        if (!seen.has(el)) {{ seen.add(el); out.push(el); }}
+                    }}
+                    for (const el of root.querySelectorAll('*')) {{
+                        if (el.shadowRoot) walk(el.shadowRoot);
+                    }}
+                }};
+                walk(document);
+                const nth = {nth};
+                if (out.length === 0) throw new Error('__HERDR_NO_MATCH__');
+                if (nth !== null) {{
+                    if (nth < 1 || nth > out.length) throw new Error('__HERDR_BAD_NTH__:' + out.length);
+                    return out[nth - 1];
+                }}
+                if (out.length > 1) throw new Error('__HERDR_MULTI__:' + out.length);
+                return out[0];
+            }})()"#,
+            sel = serde_json::to_string(selector).map_err(|e| e.to_string())?,
+            nth = nth.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        );
+        let found = self
+            .call_session(
+                target.session(),
+                "Runtime.evaluate",
+                json!({"contextId": context, "expression": expr, "returnByValue": false}),
+                ex,
+            )
+            .await?;
+        if let Some(thrown) = found.get("exceptionDetails") {
+            let detail = thrown["exception"]["description"]
+                .as_str()
+                .or(thrown["text"].as_str())
+                .unwrap_or("selector failed");
+            if detail.contains("__HERDR_NO_MATCH__") {
+                return Err(format!("No element matches {selector:?} in this frame"));
+            }
+            if let Some(rest) = detail.split("__HERDR_BAD_NTH__:").nth(1) {
+                let count = rest.lines().next().unwrap_or("0").trim();
+                return Err(format!("nth is 1-based; {count} elements match {selector:?}"));
+            }
+            if let Some(rest) = detail.split("__HERDR_MULTI__:").nth(1) {
+                let count = rest.lines().next().unwrap_or("many").trim();
+                return Err(format!(
+                    "{count} elements match {selector:?}; pass a more specific selector, ref, or 1-based nth"
+                ));
+            }
+            return Err(format!(
+                "Invalid selector {selector:?}: {}",
+                detail.lines().next().unwrap_or(detail)
+            ));
+        }
+        let object = found["result"]["objectId"]
+            .as_str()
+            .ok_or_else(|| format!("No element matches {selector:?} in this frame"))?;
+        let described = self
+            .call_session(
+                target.session(),
+                "DOM.describeNode",
+                json!({"objectId": object}),
+                ex,
+            )
+            .await;
+        let _ = self
+            .call_session(
+                target.session(),
+                "Runtime.releaseObject",
+                json!({"objectId": object}),
+                ex,
+            )
+            .await;
+        described?["node"]["backendNodeId"]
+            .as_i64()
+            .ok_or_else(|| format!("Matched element for {selector:?} has no DOM node"))
+    }
+
+    async fn verify_file_input_in(
+        &self,
+        target: &FrameTarget,
+        node: i64,
+        file_count: usize,
+        ex: &BackgroundExecutor,
+    ) -> Result<(), String> {
+        let described = self
+            .call_session(
+                target.session(),
+                "DOM.describeNode",
+                json!({"backendNodeId": node}),
+                ex,
+            )
+            .await?;
+        let tag = described["node"]["nodeName"].as_str().unwrap_or("");
+        let attrs = described["node"]["attributes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let is_file_input = tag.eq_ignore_ascii_case("INPUT")
+            && attrs.chunks(2).any(|pair| {
+                pair.len() == 2
+                    && pair[0]
+                        .as_str()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("type"))
+                    && pair[1]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("file"))
+            });
+        if !is_file_input {
+            return Err(
+                "Target element is not an <input type=\"file\">; pass selector (e.g. \"input[type=file]\") or omit it when the frame has one"
+                    .into(),
+            );
+        }
+        if file_count > 1 {
+            let allows_multiple = attrs.chunks(2).any(|pair| {
+                pair.len() == 2
+                    && pair[0]
+                        .as_str()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("multiple"))
+            });
+            if !allows_multiple {
+                return Err("This file input does not accept multiple files".into());
+            }
+        }
+        Ok(())
     }
 
     async fn send_key(&self, key: &str, ex: &BackgroundExecutor) -> Result<(), String> {
@@ -1035,7 +1849,8 @@ impl Control {
         *self.caller_label.borrow_mut() = args["caller_label"].as_str().map(str::to_owned);
         if matches!(
             command,
-            "browser.snapshot"
+            "browser.frames"
+                | "browser.snapshot"
                 | "browser.download"
                 | "browser.read"
                 | "browser.wait"
@@ -1045,6 +1860,26 @@ impl Control {
             self.emit_pointer(None, None, PointerAction::Activity);
         }
         match command {
+            "browser.frames" => {
+                let frames = self.list_frames(ex).await?;
+                let out: Vec<Value> = frames
+                    .into_iter()
+                    .map(|f| {
+                        let mut item = json!({
+                            "id": f.id,
+                            "url": f.url,
+                            "name": f.name,
+                            "main": f.is_main,
+                            "cross_origin": f.session_id.is_some(),
+                        });
+                        if let Some(parent) = f.parent_id {
+                            item["parent"] = parent.into();
+                        }
+                        item
+                    })
+                    .collect();
+                Ok(json!({"frames": out}))
+            }
             "browser.record" => match args["action"].as_str() {
                 Some("start") => self.record_start(ex).await,
                 Some("stop") => self.record_stop(ex).await,
@@ -1072,42 +1907,91 @@ impl Control {
             }
             "browser.snapshot" => {
                 // A failed snapshot invalidates all previous refs, too.
-                self.snapshot.borrow_mut().refs.clear();
+                {
+                    let mut s = self.snapshot.borrow_mut();
+                    s.refs.clear();
+                    s.target = None;
+                }
                 let interactive = match args.get("filter").map(Value::as_str) {
                     None => false,
                     Some(Some("interactive")) => true,
                     Some(Some("all")) => false,
                     _ => return Err("filter must be interactive or all".into()),
                 };
-                self.call("DOM.enable", json!({}), ex).await?;
+                let target = self.resolve_frame(args, ex).await?;
+                self.call_session(target.session(), "DOM.enable", json!({}), ex)
+                    .await?;
                 // Request all descendants so native DOM events also cover closed
                 // shadow roots and frame documents, outside a document observer.
-                self.call("DOM.getDocument", json!({"depth":-1,"pierce":true}), ex)
+                self.call_session(
+                    target.session(),
+                    "DOM.getDocument",
+                    json!({"depth":-1,"pierce":true}),
+                    ex,
+                )
+                .await?;
+                let before = self.version_in(&target, ex).await?;
+                self.call_session(target.session(), "Accessibility.enable", json!({}), ex)
                     .await?;
-                let before = self.version(ex).await?;
-                self.call("Accessibility.enable", json!({}), ex).await?;
+                let ax_params = if target.is_target_root {
+                    json!({})
+                } else {
+                    json!({"frameId": target.frame_id})
+                };
                 let tree = self
-                    .call("Accessibility.getFullAXTree", json!({}), ex)
+                    .call_session(
+                        target.session(),
+                        "Accessibility.getFullAXTree",
+                        ax_params,
+                        ex,
+                    )
                     .await?;
                 let nodes = tree["nodes"].as_array().ok_or("No accessibility tree")?;
                 let mut scope_id = None;
                 if let Some(scope) = args.get("scope").and_then(Value::as_str) {
-                    let doc = self.call("DOM.getDocument", json!({}), ex).await?;
+                    let context = self.context_for(&target, ex).await?;
+                    let expr = format!(
+                        "document.querySelector({})",
+                        serde_json::to_string(scope).map_err(|e| e.to_string())?
+                    );
                     let found = self
-                        .call(
-                            "DOM.querySelector",
-                            json!({"nodeId":doc["root"]["nodeId"],"selector":scope}),
+                        .call_session(
+                            target.session(),
+                            "Runtime.evaluate",
+                            json!({"contextId": context, "expression": expr, "returnByValue": false}),
                             ex,
                         )
                         .await?;
-                    // No match is node 0, which describeNode would report as a missing id.
-                    if found["nodeId"].as_i64().unwrap_or(0) == 0 {
-                        return Err(format!("No element matches scope {scope:?}"));
+                    if let Some(thrown) = found.get("exceptionDetails") {
+                        let detail = thrown["exception"]["description"]
+                            .as_str()
+                            .or(thrown["text"].as_str())
+                            .unwrap_or("invalid selector");
+                        return Err(format!(
+                            "Invalid scope {scope:?}: {}",
+                            detail.lines().next().unwrap_or(detail)
+                        ));
                     }
+                    let Some(object) = found["result"]["objectId"].as_str() else {
+                        return Err(format!("No element matches scope {scope:?}"));
+                    };
                     let node = self
-                        .call("DOM.describeNode", json!({"nodeId":found["nodeId"]}), ex)
-                        .await?;
-                    let backend = node["node"]["backendNodeId"]
+                        .call_session(
+                            target.session(),
+                            "DOM.describeNode",
+                            json!({"objectId": object}),
+                            ex,
+                        )
+                        .await;
+                    let _ = self
+                        .call_session(
+                            target.session(),
+                            "Runtime.releaseObject",
+                            json!({"objectId": object}),
+                            ex,
+                        )
+                        .await;
+                    let backend = node?["node"]["backendNodeId"]
                         .as_i64()
                         .ok_or("Scope did not match an element")?;
                     scope_id = Some(
@@ -1119,7 +2003,7 @@ impl Control {
                             .to_string(),
                     );
                 }
-                let after = self.version(ex).await?;
+                let after = self.version_in(&target, ex).await?;
                 if before["page"]["url"] != after["page"]["url"] {
                     return Err("Page navigated while reading; snapshot again".into());
                 }
@@ -1141,6 +2025,7 @@ impl Control {
                 let mut s = self.snapshot.borrow_mut();
                 s.generation += 1;
                 s.version = after.clone();
+                s.target = Some(target.clone());
                 while let Some(id) = pending.pop() {
                     if !seen.insert(id) {
                         continue;
@@ -1176,7 +2061,7 @@ impl Control {
                         "-".into()
                     };
                     // Where a link goes or an image comes from, relative on this site.
-                    let target = n["properties"]
+                    let target_url = n["properties"]
                         .as_array()
                         .and_then(|p| p.iter().find(|p| p["name"] == "url"))
                         .and_then(|p| p["value"]["value"].as_str())
@@ -1188,19 +2073,27 @@ impl Control {
                         })
                         .unwrap_or_default();
                     lines.push(format!(
-                        "{reference} {role} {}{target}",
+                        "{reference} {role} {}{target_url}",
                         serde_json::to_string(&name).unwrap()
                     ));
                     if lines.len() >= 1000 {
                         break;
                     }
                 }
-                Ok(
-                    json!({"url":after["page"]["url"],"title":after["page"]["title"],"generation":s.generation,"tree":lines.join("\n"),"capped":!pending.is_empty()}),
-                )
+                let mut reply = json!({
+                    "url": after["page"]["url"],
+                    "title": after["page"]["title"],
+                    "generation": s.generation,
+                    "tree": lines.join("\n"),
+                    "capped": !pending.is_empty(),
+                });
+                if !target.is_main {
+                    reply["frame"] = target.frame_id.into();
+                }
+                Ok(reply)
             }
             "browser.eval" => {
-                // The page's own world, like its console: page variables, top-level await.
+                // The page's (or frame's) own world, like its console: page variables, top-level await.
                 // CLI values that parse as JSON arrive as JSON, which is a JS expression too.
                 let js = match &args["js"] {
                     Value::String(js) => js.clone(),
@@ -1220,21 +2113,30 @@ impl Control {
                         .filter(|v| (1..=120000).contains(v))
                         .ok_or("timeout must be 1..120000 milliseconds")?,
                 };
+                let target = self.resolve_frame(args, ex).await?;
+                let default_ctx = self.default_context_for(&target, ex).await?;
+                let mut eval_params = json!({"expression":js,"replMode":true,"awaitPromise":true,"returnByValue":true,"timeout":timeout});
+                if let Some(ctx_id) = default_ctx {
+                    eval_params["contextId"] = ctx_id.into();
+                }
                 // Chromium's own timeout stops runaway synchronous code (it answers with an
                 // internal error); ours also bounds a pending promise.
-                let armed = self.arm_eval_pointer(ex).await;
+                let armed = self.arm_eval_pointer_in(&target, ex).await;
                 let started = Instant::now();
                 let eval_res = self
-                    .call_within(
+                    .call_session_within(
+                        target.session(),
                         "Runtime.evaluate",
-                        json!({"expression":js,"replMode":true,"awaitPromise":true,"returnByValue":true,"timeout":timeout}),
+                        eval_params,
                         Duration::from_millis(timeout + 1000),
                         ex,
                     )
                     .await;
                 let timed_out = eval_res.is_err() && started.elapsed() >= Duration::from_millis(timeout);
                 if !timed_out {
-                    if let Some((pos, rect, action)) = self.finish_eval_pointer(armed, ex).await {
+                    if let Some((pos, rect, action)) =
+                        self.finish_eval_pointer_in(&target, armed, ex).await
+                    {
                         self.emit_pointer(Some(pos), Some(rect), action);
                     } else {
                         self.emit_pointer(None, None, PointerAction::Activity);
@@ -1266,8 +2168,16 @@ impl Control {
                 if out.to_string().len() > EVAL_RESULT {
                     return Err(format!("Result exceeds {EVAL_RESULT} bytes; return less, e.g. slice or map to the fields needed"));
                 }
-                let page = self.version(ex).await.ok();
-                Ok(json!({"result":out,"type":result["type"],"url":page.as_ref().map(|p| p["page"]["url"].clone())}))
+                let page = self.version_in(&target, ex).await.ok();
+                let mut reply = json!({
+                    "result": out,
+                    "type": result["type"],
+                    "url": page.as_ref().map(|p| p["page"]["url"].clone()),
+                });
+                if !target.is_main {
+                    reply["frame"] = target.frame_id.into();
+                }
+                Ok(reply)
             }
             "browser.tools" => {
                 let value = self
@@ -1351,14 +2261,16 @@ impl Control {
                         .filter(|v| (1..=120000).contains(v))
                         .ok_or("timeout must be 1..120000 milliseconds")?,
                 };
-                // The page fetches it, from Herdr's isolated world: the page's cookies and
+                // The page (or frame) fetches it, from Herdr's isolated world: the frame's cookies and
                 // sign-in, its CORS rules, relative and blob: URLs, and no page script can wrap
                 // fetch there. The bytes cross DevTools as base64, as a screenshot's do.
-                let context = self.context(ex).await?;
+                let target = self.resolve_frame(args, ex).await?;
+                let context = self.context_for(&target, ex).await?;
                 let expression = format!("{DOWNLOAD}({}, {DOWNLOAD_BYTES})", Value::String(url.into()));
                 let started = Instant::now();
                 let value = self
-                    .call_within(
+                    .call_session_within(
+                        target.session(),
                         "Runtime.evaluate",
                         json!({"expression":expression,"contextId":context,"awaitPromise":true,"returnByValue":true}),
                         Duration::from_millis(timeout),
@@ -1422,14 +2334,65 @@ impl Control {
                 apply_quarantine(&path);
                 Ok(json!({"path":path,"bytes":bytes.len(),"content_type":kind,"status":status,"url":got["url"]}))
             }
+            "browser.upload" => {
+                let paths = parse_upload_paths(&args["paths"])?;
+                let (node, target) = if args.get("ref").is_some_and(|v| !v.is_null())
+                    || args.get("name").is_some_and(|v| !v.is_null())
+                {
+                    if args.get("selector").is_some_and(|v| !v.is_null()) {
+                        return Err("Pass ref/name or selector, not both".into());
+                    }
+                    self.node(args, ex).await?
+                } else {
+                    let target = self.resolve_frame(args, ex).await?;
+                    let selector = match args.get("selector") {
+                        None | Some(Value::Null) => "input[type=\"file\"]",
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+                        _ => return Err("selector must be a non-empty CSS selector".into()),
+                    };
+                    let nth = args.get("nth").and_then(Value::as_u64);
+                    let id = self.find_file_input_in(&target, selector, nth, ex).await?;
+                    (id, target)
+                };
+                self.verify_file_input_in(&target, node, paths.len(), ex)
+                    .await?;
+                self.call_session(target.session(), "DOM.enable", json!({}), ex)
+                    .await?;
+                self.call_session(
+                    target.session(),
+                    "DOM.setFileInputFiles",
+                    json!({"files": paths, "backendNodeId": node}),
+                    ex,
+                )
+                .await?;
+                if let Ok((pos, rect, _)) = self.point_and_rect_in(&target, node, ex).await {
+                    self.emit_pointer(Some(pos), rect, PointerAction::Move);
+                } else {
+                    self.emit_pointer(None, None, PointerAction::Activity);
+                }
+                let page = self.version_in(&target, ex).await.ok();
+                Ok(json!({
+                    "ok": true,
+                    "files": paths,
+                    "frame": target.frame_id,
+                    "url": page.as_ref().map(|p| p["page"]["url"].clone()),
+                }))
+            }
             "browser.read" => {
                 let format = args["format"].as_str().unwrap_or("text");
                 if !matches!(format, "text" | "markdown") {
                     return Err("format must be text or markdown".into());
                 }
+                let target = self.resolve_frame(args, ex).await?;
                 // innerText includes only rendered text; no HTML, hidden inputs, or form values.
                 // Markdown is deliberately plain text (valid Markdown), escaping syntax below.
-                let mut result = self.evaluate("({url:location.href,title:document.title,text:(document.body?.innerText || '').slice(0,20000),capped:(document.body?.innerText.length || 0)>20000})", ex).await?;
+                let mut result = self
+                    .evaluate_in(
+                        &target,
+                        "({url:location.href,title:document.title,text:(document.body?.innerText || '').slice(0,20000),capped:(document.body?.innerText.length || 0)>20000})",
+                        ex,
+                    )
+                    .await?;
                 if format == "markdown" {
                     let text = result["text"].as_str().unwrap_or("");
                     let escaped: String = text
@@ -1445,29 +2408,36 @@ impl Control {
                     result["text"] = escaped.into();
                 }
                 result["format"] = format.into();
+                if !target.is_main {
+                    result["frame"] = target.frame_id.into();
+                }
                 Ok(result)
             }
             "browser.click" => {
-                let node = self.node(args, ex).await?;
-                self.click(node, ex).await?;
-                Ok(json!({"ok":true,"url":self.version(ex).await?["page"]["url"]}))
+                let (node, target) = self.node(args, ex).await?;
+                self.click_in(&target, node, ex).await?;
+                let mut reply = json!({"ok":true,"url":self.version_in(&target, ex).await?["page"]["url"]});
+                if !target.is_main {
+                    reply["frame"] = target.frame_id.into();
+                }
+                Ok(reply)
             }
             "browser.type" => {
                 let text = args["text"].as_str().ok_or("text is required")?;
                 if text.len() > 20000 {
                     return Err("text exceeds 20000 bytes".into());
                 }
-                let node = self.node(args, ex).await?;
-                self.field(node, ex).await?;
-                self.click(node, ex).await?;
-                self.editable_target(node, ex).await?;
-                self.press("Meta+a", ex).await?;
-                self.editable_target(node, ex).await?;
+                let (node, target) = self.node(args, ex).await?;
+                self.field_in(&target, node, ex).await?;
+                self.click_in(&target, node, ex).await?;
+                self.editable_target_in(&target, node, ex).await?;
+                self.press_in(&target, "Meta+a", ex).await?;
+                self.editable_target_in(&target, node, ex).await?;
                 self.call("Input.insertText", json!({"text":text}), ex)
                     .await?;
                 self.emit_pointer(None, None, PointerAction::Activity);
                 if args["submit"] == true {
-                    self.press("Enter", ex).await?;
+                    self.press_in(&target, "Enter", ex).await?;
                 }
                 Ok(json!({"ok":true}))
             }
@@ -1502,12 +2472,13 @@ impl Control {
                 Ok(json!({"ok":true,"filled":filled,"url":self.version(ex).await?["page"]["url"]}))
             }
             "browser.press" => {
-                if let Some((pos, rect)) = self.active_element_target(ex).await {
+                let target = self.resolve_frame(args, ex).await?;
+                if let Some((pos, rect)) = self.active_element_target_in(&target, ex).await {
                     self.emit_pointer(Some(pos), Some(rect), PointerAction::Activity);
                 } else {
                     self.emit_pointer(None, None, PointerAction::Activity);
                 }
-                self.press(args["key"].as_str().ok_or("key is required")?, ex)
+                self.press_in(&target, args["key"].as_str().ok_or("key is required")?, ex)
                     .await?;
                 Ok(json!({"ok":true}))
             }
@@ -1532,11 +2503,12 @@ impl Control {
                     return Err("Pass ref or name to bring an element into view, dy/dx to wheel the page, or both to wheel over that element".into());
                 }
                 if !wheel {
-                    let node = self.node(args, ex).await?;
-                    if let Ok((pos, rect)) = self.point_and_rect(node, ex).await {
+                    let (node, target) = self.node(args, ex).await?;
+                    if let Ok((pos, rect, _)) = self.point_and_rect_in(&target, node, ex).await {
                         self.emit_pointer(Some(pos), rect, PointerAction::Scroll);
                     } else {
-                        self.call(
+                        self.call_session(
+                            target.session(),
                             "DOM.scrollIntoViewIfNeeded",
                             json!({"backendNodeId":node}),
                             ex,
@@ -1546,13 +2518,15 @@ impl Control {
                     }
                     return Ok(json!({"ok":true}));
                 }
-                let (point, rect) = if element {
-                    let (pos, rect) = self.point_and_rect(self.node(args, ex).await?, ex).await?;
-                    (Some(pos), rect)
+                let (target, local_point, top_rect) = if element {
+                    let (node, target) = self.node(args, ex).await?;
+                    let (_, rect, local_pos) = self.point_and_rect_in(&target, node, ex).await?;
+                    (target, Some(local_pos), rect)
                 } else {
-                    (None, None)
+                    (self.resolve_frame(args, ex).await?, None, None)
                 };
-                self.wheel(point, rect, dx, dy, via, ex).await
+                self.wheel_in(&target, local_point, top_rect, dx, dy, via, ex)
+                    .await
             }
             "browser.wait" => {
                 let count = ["text", "url", "load", "settled"]
@@ -1576,6 +2550,7 @@ impl Control {
                         .filter(|v| *v <= 120000)
                         .ok_or("timeout must be 0..120000 milliseconds")?,
                 };
+                let target = self.resolve_frame(args, ex).await?;
                 let deadline = Instant::now() + Duration::from_millis(timeout);
                 loop {
                     let condition = if let Some(text) = args.get("text") {
@@ -1589,7 +2564,11 @@ impl Control {
                     };
                     // A navigation can destroy a context between polling reads.
                     // Only reads are retried; input commands are never replayed.
-                    if self.evaluate(&condition, ex).await.is_ok_and(|v| v == true) {
+                    if self
+                        .evaluate_in(&target, &condition, ex)
+                        .await
+                        .is_ok_and(|v| v == true)
+                    {
                         return Ok(json!({"ok":true}));
                     }
                     if Instant::now() >= deadline {
@@ -2095,10 +3074,241 @@ fn env_login(file: &str, user_key: &str, password_key: &str, site: &str) -> Resu
     })
 }
 
+fn collect_frame_tree(
+    node: &Value,
+    session_id: Option<&str>,
+    is_main_tree: bool,
+    is_root: bool,
+    out: &mut Vec<FrameEntry>,
+) {
+    let frame = &node["frame"];
+    if let Some(id) = frame["id"].as_str() {
+        let mut url = frame["url"].as_str().unwrap_or("").to_string();
+        if let Some(frag) = frame["urlFragment"].as_str() {
+            url.push_str(frag);
+        }
+        out.push(FrameEntry {
+            id: id.to_string(),
+            parent_id: frame["parentId"].as_str().map(str::to_string),
+            session_id: session_id.map(str::to_string),
+            url,
+            name: frame["name"].as_str().unwrap_or("").to_string(),
+            is_main: is_main_tree && is_root,
+            is_target_root: is_root,
+        });
+    }
+    if let Some(children) = node["childFrames"].as_array() {
+        for child in children {
+            collect_frame_tree(child, session_id, is_main_tree, false, out);
+        }
+    }
+}
+
+fn merge_frame_entries(
+    mut entries: Vec<FrameEntry>,
+    oopif_trees: Vec<(String, String, Vec<FrameEntry>)>,
+) -> Vec<FrameEntry> {
+    for (target_id, fallback_url, tree) in oopif_trees {
+        for mut frame in tree {
+            if frame.url.is_empty() && frame.id == target_id {
+                frame.url = fallback_url.clone();
+            }
+            if let Some(existing) = entries.iter_mut().find(|e| e.id == frame.id) {
+                if frame.parent_id.is_none() {
+                    frame.parent_id = existing.parent_id.clone();
+                }
+                if frame.name.is_empty() {
+                    frame.name = existing.name.clone();
+                }
+                if frame.url.is_empty() {
+                    frame.url = existing.url.clone();
+                }
+                *existing = frame;
+            } else {
+                entries.push(frame);
+            }
+        }
+    }
+    entries
+}
+
+fn resolve_frame_query<'a>(frames: &'a [FrameEntry], raw_query: &str) -> Result<&'a FrameEntry, String> {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return Err("frame must be a non-empty string (frame id, name, or URL substring)".into());
+    }
+    if let Some(exact_id) = frames.iter().find(|f| f.id == query) {
+        return Ok(exact_id);
+    }
+    if query.eq_ignore_ascii_case("main") {
+        if let Some(main) = frames.iter().find(|f| f.is_main) {
+            return Ok(main);
+        }
+    }
+    let name_matches: Vec<&FrameEntry> = frames
+        .iter()
+        .filter(|f| !f.name.is_empty() && f.name == query)
+        .collect();
+    if name_matches.len() == 1 {
+        return Ok(name_matches[0]);
+    }
+    if name_matches.len() > 1 {
+        let list = name_matches
+            .iter()
+            .map(|f| format!("{} ({})", f.id, f.url))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("Multiple frames named {query:?} ({list}); pass frame id"));
+    }
+    let lower = query.to_ascii_lowercase();
+    let url_matches: Vec<&FrameEntry> = frames
+        .iter()
+        .filter(|f| f.url.to_ascii_lowercase().contains(&lower))
+        .collect();
+    match url_matches.len() {
+        1 => Ok(url_matches[0]),
+        0 => Err(format!("No frame matches {query:?}; run browser.frames to list frames")),
+        n => {
+            let list = url_matches
+                .iter()
+                .map(|f| format!("{} ({})", f.id, f.url))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!("{n} frames match {query:?} ({list}); pass the exact frame id"))
+        }
+    }
+}
+
+fn parse_upload_paths(value: &Value) -> Result<Vec<String>, String> {
+    let raw: Vec<&str> = match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or("paths must be a file path string or an array of file path strings")?;
+                out.push(s);
+            }
+            out
+        }
+        _ => return Err("paths is required: a file path string or array of file paths".into()),
+    };
+    if raw.is_empty() {
+        return Err("paths must contain at least one file path".into());
+    }
+    if raw.len() > 100 {
+        return Err("paths cannot exceed 100 files at once".into());
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut resolved = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err("paths cannot contain an empty path".into());
+        }
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            let base = home
+                .as_ref()
+                .ok_or("Cannot expand '~': HOME is not set")?;
+            base.join(rest)
+        } else {
+            std::path::PathBuf::from(trimmed)
+        };
+        let canonical = std::fs::canonicalize(&expanded)
+            .map_err(|e| format!("Cannot open file {trimmed:?}: {e}"))?;
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("Cannot inspect file {trimmed:?}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("Not a regular file: {trimmed:?}"));
+        }
+        let path_str = canonical
+            .to_str()
+            .ok_or_else(|| format!("File path is not valid UTF-8: {trimmed:?}"))?;
+        resolved.push(path_str.to_string());
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PointerAction, download_name, listed_url, parse_eval_pointer_target, parse_site_rule};
+    use super::{
+        FrameEntry, PointerAction, collect_frame_tree, download_name, listed_url,
+        merge_frame_entries, parse_eval_pointer_target, parse_site_rule, parse_upload_paths,
+        resolve_frame_query,
+    };
     use serde_json::json;
+
+    #[test]
+    fn frame_tree_merge_and_query_handles_same_origin_and_oopif() {
+        let main_tree = json!({
+            "frame": {"id": "M1", "url": "https://whop.com/admin", "name": ""},
+            "childFrames": [
+                {"frame": {"id": "S1", "parentId": "M1", "url": "https://whop.com/embed", "name": "inner"}},
+                {"frame": {"id": "O1", "parentId": "M1", "url": "", "name": "whop-files"}}
+            ]
+        });
+        let oopif_tree = json!({
+            "frame": {"id": "O1", "url": "https://files.apps.whop.com/exp_123/admin", "name": ""},
+            "childFrames": []
+        });
+        let mut main_entries = Vec::new();
+        collect_frame_tree(&main_tree, None, true, true, &mut main_entries);
+        let mut oopif_entries = Vec::new();
+        collect_frame_tree(&oopif_tree, Some("sid-1"), false, true, &mut oopif_entries);
+
+        let frames = merge_frame_entries(
+            main_entries,
+            vec![("O1".into(), "https://files.apps.whop.com/fallback".into(), oopif_entries)],
+        );
+        assert_eq!(frames.len(), 3);
+        assert!(frames[0].is_main && frames[0].session_id.is_none());
+        assert_eq!(frames[1].id, "S1");
+        assert!(frames[1].session_id.is_none() && !frames[1].is_target_root);
+        assert_eq!(frames[2].id, "O1");
+        assert_eq!(frames[2].parent_id.as_deref(), Some("M1"));
+        assert_eq!(frames[2].session_id.as_deref(), Some("sid-1"));
+        assert_eq!(frames[2].name, "whop-files");
+        assert_eq!(frames[2].url, "https://files.apps.whop.com/exp_123/admin");
+        assert!(frames[2].is_target_root && !frames[2].is_main);
+
+        assert_eq!(resolve_frame_query(&frames, "O1").unwrap().id, "O1");
+        assert_eq!(resolve_frame_query(&frames, "main").unwrap().id, "M1");
+        assert_eq!(resolve_frame_query(&frames, "whop-files").unwrap().id, "O1");
+        assert_eq!(resolve_frame_query(&frames, "files.apps.whop.com").unwrap().id, "O1");
+        assert!(resolve_frame_query(&frames, "whop.com").unwrap_err().contains("3 frames match"));
+        assert!(resolve_frame_query(&frames, "missing.invalid").unwrap_err().contains("browser.frames"));
+    }
+
+    #[test]
+    fn upload_paths_validates_files_and_rejects_directories_or_empty() {
+        let dir = std::env::temp_dir().join(format!("herdr-upload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let single = parse_upload_paths(&json!(file.to_str().unwrap())).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(single[0].ends_with("sample.txt"));
+
+        let multi = parse_upload_paths(&json!([file.to_str().unwrap()])).unwrap();
+        assert_eq!(multi, single);
+
+        assert!(parse_upload_paths(&json!([])).unwrap_err().contains("at least one"));
+        assert!(parse_upload_paths(&json!(dir.to_str().unwrap())).unwrap_err().contains("Not a regular file"));
+        assert!(parse_upload_paths(&json!(dir.join("nope.txt").to_str().unwrap())).unwrap_err().contains("Cannot open file"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = FrameEntry {
+            id: String::new(),
+            parent_id: None,
+            session_id: None,
+            url: String::new(),
+            name: String::new(),
+            is_main: false,
+            is_target_root: false,
+        };
+    }
 
     #[test]
     fn eval_pointer_target_picks_dom_click_or_focus_and_ignores_reads() {

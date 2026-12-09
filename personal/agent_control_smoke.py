@@ -26,7 +26,22 @@ PAGE = b'''<!doctype html><title>Agent control fixture</title>
 <label>Name <input id="name" autocomplete="off"></label>
 <label>Secret <input type="password" id="secret" autocomplete="off"></label><button>Submit</button></form>
 <p id="result">Waiting for input</p><p id="key"></p><p id="scroll"></p><p id="cookie"></p><script>document.querySelector('#cookie').textContent='Cookie: '+document.cookie;document.addEventListener('keydown',e=>{if(e.key==='Tab')document.querySelector('#key').textContent='Tab received'});window.addEventListener('scroll',()=>{if(scrollY>0)document.querySelector('#scroll').textContent='Scroll received'})</script><p><a href="/next">Next page</a></p></main>
+<div style="margin:40px 0 0 60px"><iframe name="same-frame" src="/same-frame" style="width:420px;height:200px;border:8px solid #888;padding:12px"></iframe></div>
+<div style="margin:20px 0 0 80px"><iframe name="oopif-frame" src="http://localhost:__PORT__/oopif-frame" style="width:420px;height:220px;border:10px solid #444;padding:15px"></iframe></div>
 <div style="height:1500px"></div><p>Bottom of fixture</p>'''
+SAME_FRAME = b'''<!doctype html><title>Same frame</title>
+<style>body{font:16px system-ui;margin:12px}</style>
+<button onclick="document.querySelector('#sf-out').textContent='Same clicked'">Same btn</button>
+<p id="sf-out">Same waiting</p>'''
+OOPIF_FRAME = b'''<!doctype html><title>OOPIF frame</title>
+<style>body{font:16px system-ui;margin:14px}</style>
+<button onclick="document.querySelector('#of-out').textContent='OOPIF clicked'">OOPIF btn</button>
+<form onsubmit="event.preventDefault();document.querySelector('#of-out').textContent='OOPIF typed: '+document.querySelector('#of-in').value">
+<label>Note <input id="of-in" autocomplete="off"></label>
+<label>Pin <input type="password" id="of-pw" autocomplete="off"></label><button>Save</button>
+</form>
+<input id="of-file" type="file" style="display:none" onchange="document.querySelector('#of-upload').textContent='Uploaded: '+[...this.files].map(f=>f.name+':'+f.size).join(',')">
+<p id="of-out">OOPIF waiting</p><p id="of-upload">No file</p>'''
 # Every byte value, so a download proves the base64 round trip is exact.
 ASSET = bytes(range(256)) * 40
 
@@ -62,8 +77,11 @@ def main():
                 self.send_header('Content-Length', '0')
                 self.end_headers()
                 return
-            body = PAGE if self.path != '/next' else b'<!doctype html><title>Next fixture</title><h1>Navigation complete</h1>'
-            if self.path.startswith('/files/asset.bin'): body = ASSET
+            if self.path == '/same-frame': body = SAME_FRAME
+            elif self.path == '/oopif-frame': body = OOPIF_FRAME
+            elif self.path == '/next': body = b'<!doctype html><title>Next fixture</title><h1>Navigation complete</h1>'
+            elif self.path.startswith('/files/asset.bin'): body = ASSET
+            else: body = PAGE.replace(b'__PORT__', str(self.server.server_port).encode())
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream' if body is ASSET else 'text/html')
             # Like a public CDN: any origin may read it, which refuses reads that carry cookies.
@@ -264,7 +282,37 @@ def main():
         assert inner['moved'] and not inner['at_end'] and 100 < inner['top'] < 300 < inner['max_top'] < 1000, inner
         command('browser.scroll', expect_error='Pass ref or name')
         command('browser.scroll', name='Inner top')
+        # Frames & OOPIF targeting + native file upload (DOM.setFileInputFiles).
+        frames = command('browser.frames')['frames']
+        assert any(f['main'] and not f['cross_origin'] for f in frames), frames
+        same_f = next(f for f in frames if '/same-frame' in f['url'])
+        oopif_f = next(f for f in frames if '/oopif-frame' in f['url'])
+        assert not same_f['cross_origin'] and oopif_f['cross_origin'], (same_f, oopif_f)
+        # Same-origin iframe eval + snapshot + click
+        assert command('browser.eval', frame='same-frame', js='document.title')['result'] == 'Same frame'
+        sf_snap = command('browser.snapshot', frame=same_f['id'])
+        command('browser.click', ref=ref(sf_snap, 'button', 'Same btn'))
+        command('browser.wait', frame='same-frame', text='Same clicked')
+        # Cross-origin OOPIF eval + read + snapshot + click + type + password refusal
+        assert command('browser.eval', frame='localhost', js='location.hostname')['result'] == 'localhost'
+        assert 'OOPIF waiting' in command('browser.read', frame='oopif-frame')['text']
+        of_snap = command('browser.snapshot', frame=oopif_f['id'])
+        command('browser.click', ref=ref(of_snap, 'button', 'OOPIF btn'))
+        command('browser.wait', frame='oopif-frame', text='OOPIF clicked')
+        command('browser.type', frame='oopif-frame', name='Note', text='Hello OOPIF', submit=True)
+        command('browser.wait', frame='oopif-frame', text='OOPIF typed: Hello OOPIF')
+        command('browser.type', frame='oopif-frame', name='Pin', text='nope', expect_error='Password fields')
+        # Native upload on a display:none <input type="file"> inside the cross-origin OOPIF
+        sample = work / 'upload-sample.bin'
+        sample.write_bytes(b'hello-from-herdr-upload-12345')
+        up = command('browser.upload', frame='oopif-frame', paths=str(sample))
+        assert up['ok'] and up['frame'] == oopif_f['id'] and len(up['files']) == 1, up
+        command('browser.wait', frame='oopif-frame', text=f'Uploaded: upload-sample.bin:{len(sample.read_bytes())}')
+        command('browser.upload', frame='oopif-frame', paths=[str(sample), str(sample)], expect_error='multiple files')
+        command('browser.upload', frame='oopif-frame', paths=str(work), expect_error='Not a regular file')
         person = command('browser.open', profile='person', url=url, caller='qa-terminal-b')
+        command('browser.frames', pane=person['pane'], expect_error='person-profile')
+        command('browser.upload', pane=person['pane'], paths=str(sample), expect_error='person-profile')
         command('browser.read', pane=person['pane'], expect_error='person-profile')
         command('browser.eval', pane=person['pane'], js='document.title', expect_error='person-profile')
         command('browser.download', pane=person['pane'], url='files/asset.bin', expect_error='person-profile')

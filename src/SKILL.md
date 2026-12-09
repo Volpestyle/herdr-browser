@@ -311,30 +311,37 @@ this task. This is an accidental-access guard, not authentication.
 
 Page commands return their result through `herdr-browser do`:
 
-- `browser.snapshot {pane?, scope?, filter?: "interactive" | "all"}`: accessibility
+- `browser.frames {pane?}`: list the page's frames (main frame plus same-origin and
+  cross-origin/OOPIF iframes) with each frame's `id`, `parent`, `url`, `name`,
+  `main`, and `cross_origin` flag. Pass `frame` (a frame `id`, `name`, or unique
+  URL substring such as `files.apps.whop.com`) to `browser.snapshot`, `browser.read`,
+  `browser.eval`, `browser.click`, `browser.type`, `browser.press`, `browser.scroll`,
+  `browser.wait`, `browser.download`, or `browser.upload` to act inside an iframe.
+- `browser.snapshot {pane?, frame?, scope?, filter?: "interactive" | "all"}`: accessibility
   tree as compact `e12 button "Sign in"` lines, URL, title and generation. Links and
   images end with where they point, `e7 link "" -> /explore` (site-relative on the
   page's own origin), so unlabeled icons and lists of links can be told apart.
+  Optional `frame` snapshots a child iframe (refs remember their frame, so follow-up
+  `browser.click`/`browser.type`/`browser.upload` with `--ref` work directly).
   Optional `scope` is a CSS selector (one that matches nothing is an error);
   `filter: "interactive"` keeps only controls.
   At most 1000 nodes, with names capped to 300 characters; `capped` says if cut.
-- `browser.read {pane?, format?: "text" | "markdown"}`: rendered visible text,
+- `browser.read {pane?, frame?, format?: "text" | "markdown"}`: rendered visible text,
   URL and title, capped to 20000 characters. Markdown is escaped plain text.
-- `browser.eval {pane?, js, timeout?}`: evaluate JavaScript in the page, like its
-  console: page variables, top-level `await`, and the last expression's value back as
-  JSON in `result` (up to 200000 bytes; return only the fields needed). One call can
-  list a page's links, count items or read its state, where a snapshot would take
-  several. It reads and does whatever the page can, including field values and
-  storage, with the page's sign-in: on a person pane pass `confirmed` only for a
-  page the owner authorized for this task, and never return secrets. Timeout is in
-  milliseconds (default 5000, maximum 120000). Each call runs in its own block, so
-  its `const`/`let` names neither persist nor clash with an earlier call's; assign
-  `window.name = …` to keep a value. Never call `alert`, `confirm` or
-  `prompt`: a dialog blocks the page.
-  - **File inputs (`<input type="file">`)**: attach local non-secret files without
-    opening a native file picker by building a `DataTransfer` + `new File(...)` in
-    `browser.eval`, assigning `input.files = dt.files`, and dispatching `input` and
-    `change` events.
+- `browser.eval {pane?, frame?, js, timeout?}`: evaluate JavaScript in the page (or a
+  child frame), like its console: page variables, top-level `await`, and the last
+  expression's value back as JSON in `result` (up to 200000 bytes; return only the
+  fields needed). One call can list a page's links, count items or read its state,
+  where a snapshot would take several. It reads and does whatever the page can,
+  including field values and storage, with the page's sign-in: on a person pane pass
+  `confirmed` only for a page the owner authorized for this task, and never return
+  secrets. Timeout is in milliseconds (default 5000, maximum 120000). Each call runs
+  in its own block, so its `const`/`let` names neither persist nor clash with an
+  earlier call's; assign `window.name = …` to keep a value. Never call `alert`,
+  `confirm` or `prompt`: a dialog blocks the page.
+  - **File inputs (`<input type="file">`)**: prefer `browser.upload` (native
+    `DOM.setFileInputFiles`, works inside cross-origin iframes and handles large
+    files without base64 or a file picker).
   - **Downloads**: `http`/`https` and web-origin `blob:` downloads save under
     `~/.config/herdr-app-browser/downloads/` on agent panes (person panes show the
     save dialog; save a known URL there with `browser.download`).
@@ -342,10 +349,16 @@ Page commands return their result through `herdr-browser do`:
     stdout or chat. Wrap `herdr-browser do browser.eval` in a local script that reads
     the subprocess stdout in memory and pipes it straight to a `0600` file or a
     secret CLI (`gh secret set`, Keychain) without echoing a byte.
+- `browser.upload {pane?, frame?, ref? | selector? | name?, role?, nth?, paths}`:
+  attach one or more local regular files (`paths` as a string or array of paths)
+  directly to an `<input type="file">` without opening a native file picker. Works
+  on hidden inputs and inside cross-origin iframes (`frame`). Omit `ref`/`selector`/`name`
+  when the frame has a single `<input type="file">`, or pass `selector`/`nth` to
+  disambiguate. Like `browser.eval`, a person pane needs `confirmed`.
 - `browser.tools {pane?}`: list WebMCP tools the page registered on `document.modelContext` or `navigator.modelContext` (name, description, inputSchema, annotations).
 - `browser.tool {pane?, name, input?, timeout?}`: invoke a registered WebMCP tool by `name` with optional JSON `input` (default timeout 15000 ms, maximum 120000 ms). Like `browser.eval`, a person pane needs `confirmed`.
-- `browser.download {pane?, url, timeout?}`: save a file with the page's own
-  sign-in. The page fetches `url` (relative, `data:` and `blob:` URLs too; another
+- `browser.download {pane?, frame?, url, timeout?}`: save a file with the page's (or
+  frame's) own sign-in. The page fetches `url` (relative, `data:` and `blob:` URLs too; another
   site only if it lets this page read it, CORS, and without cookies when that site
   lets any origin read it, as public CDNs do) and the bytes land under the app
   home's `downloads/`, keeping the site's file name and never overwriting. Replies
@@ -354,11 +367,12 @@ Page commands return their result through `herdr-browser do`:
   images a CDN serves only to the signed-in site (`curl` gets 403) rather than
   base64 through `browser.eval`. Like `browser.eval` it acts with the page's
   sign-in, so a person pane needs `confirmed`.
-- `browser.click {pane?, ref? | name, role?, nth?}`: click a snapshot element, or
-  the one whose accessible name is exactly `name` (no snapshot needed). Without
+- `browser.click {pane?, frame?, ref? | name, role?, nth?}`: click a snapshot element, or
+  the one whose accessible name is exactly `name` (no snapshot needed; pass `frame`
+  with `name` to click inside an iframe). Without
   `role` only interactive roles match; `role`/`nth` (1-based) pick among several.
   Refs survive unrelated DOM churn and expire on navigation or node removal.
-- `browser.type {pane?, ref? | name, role?, nth?, text, submit?}`: replace a field's
+- `browser.type {pane?, frame?, ref? | name, role?, nth?, text, submit?}`: replace a field's
   text, optionally Enter to submit. Password fields are refused; use `browser.signin`.
 - `browser.signin {pane?, item}`: fill and submit the page's login form from a
   1Password item. The app runs `op` itself (the person approves with Touch ID), and
@@ -369,10 +383,11 @@ Page commands return their result through `herdr-browser do`:
   When the page asks for an HTTP sign-in instead (`browser.inspect` reports the
   asking host as `auth`, and the pane shows a username/password row), the same
   command answers it, under the same host rule.
-- `browser.press {pane?, key}`: a page key such as Enter, Tab, Escape,
-  ArrowDown, or a character/chord such as `Meta+a`. Password input is refused.
-- `browser.scroll {pane?, ref? | name, dy?, dx?, via?: "wheel" | "script"}`: with only `ref`/`name`, scroll that
-  element into view. With `dy`/`dx` (CSS pixels), wheel at the middle of the page, or
+- `browser.press {pane?, frame?, key}`: a page key such as Enter, Tab, Escape,
+  ArrowDown, or a character/chord such as `Meta+a`. Password input is refused. Pass
+  `frame` when focus is inside an iframe.
+- `browser.scroll {pane?, frame?, ref? | name, dy?, dx?, via?: "wheel" | "script"}`: with only `ref`/`name`, scroll that
+  element into view. With `dy`/`dx` (CSS pixels), wheel at the middle of the page (or frame), or
   over the element when one is also given (a list that scrolls inside the page). A
   wheel replies with what moved: `moved`, `dy`/`dx` actually scrolled, `top`/`left`
   and `max_top`/`max_left` of the scroller, and `at_end` once it can go no further
@@ -382,10 +397,10 @@ Page commands return their result through `herdr-browser do`:
   once. A page that is not on screen is not rendered and a wheel stalls there, so it
   gets the script automatically; content that loads on scroll may then wait for a
   screenshot or for the pane to be shown. Pass `via` to choose.
-- `browser.wait {pane?, text? | url? | load? | settled?, timeout?}`: wait for visible
+- `browser.wait {pane?, frame?, text? | url? | load? | settled?, timeout?}`: wait for visible
   text, a URL substring, `load: true`, or `settled: true` (loaded, the images in view
   arrived and the DOM quiet for 400 ms: use it after a scroll or click before a
-  screenshot). Pass exactly one condition. Timeout is in milliseconds (default 5000,
+  screenshot). Pass `frame` to wait inside an iframe. Pass exactly one condition. Timeout is in milliseconds (default 5000,
   maximum 120000); returns `timeout: true` if unmet, as a page that never rests does.
 - `browser.screenshot {pane?, scale?, format?: "png" | "jpeg", full?}`: page-only
   image path under the app home's `screenshots/`, including when the window is not
