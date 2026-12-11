@@ -4,7 +4,7 @@ use dispatch2::DispatchQueue;
 use objc2::{
     ClassType, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, ProtocolBuilder, Sel},
+    runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Imp, ProtocolBuilder, Sel},
     sel,
 };
 use objc2_app_kit::{NSApplication, NSEvent};
@@ -202,6 +202,41 @@ fn application() -> anyhow::Result<()> {
     Ok(())
 }
 
+extern "C-unwind" fn no_paired_devices(_: &AnyClass, _: Sel) -> *mut AnyObject {
+    std::ptr::null_mut()
+}
+extern "C-unwind" fn never_paired(_: &AnyObject, _: Sel) -> Bool {
+    Bool::NO
+}
+
+/// Chromium's Mac Bluetooth adapter rescans paired classic devices on the UI
+/// thread every 500 ms for as long as a page holds it (a passkey sign-in or Web
+/// Bluetooth). IOBluetooth answers each `isPaired` with one blocking bluetoothd
+/// round trip per pairing, so the scan grows with the square of the pairings: a
+/// Mac with 17 kept this thread waiting two thirds of the time, and typing
+/// lagged in every pane. Chromium now sees no paired classic devices, which only
+/// Bluetooth serial ports used. Passkeys on a nearby phone use Bluetooth LE.
+fn skip_paired_bluetooth_scan() -> bool {
+    let Some(class) = AnyClass::get(c"IOBluetoothDevice") else { return false };
+    let (Some(paired_devices), Some(is_paired)) =
+        (class.class_method(sel!(pairedDevices)), class.instance_method(sel!(isPaired)))
+    else {
+        return false;
+    };
+    // Each replacement keeps the signature of the method it stands in for.
+    unsafe {
+        paired_devices.set_implementation(std::mem::transmute::<
+            extern "C-unwind" fn(&AnyClass, Sel) -> *mut AnyObject,
+            Imp,
+        >(no_paired_devices));
+        is_paired.set_implementation(std::mem::transmute::<
+            extern "C-unwind" fn(&AnyObject, Sel) -> Bool,
+            Imp,
+        >(never_paired));
+    }
+    true
+}
+
 /// Called only on an actual GUI launch, after CLI handling and before GPUI runs.
 pub fn prepare() -> anyhow::Result<()> {
     let executable = std::env::current_exe()?;
@@ -219,6 +254,9 @@ pub fn prepare() -> anyhow::Result<()> {
     // Keep code mapped until process exit, including native view deallocation.
     std::mem::forget(loader);
     application()?;
+    if !skip_paired_bluetooth_scan() {
+        tracing::warn!("IOBluetoothDevice is unavailable; Chromium may poll paired Bluetooth devices");
+    }
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     Ok(())
 }
@@ -363,5 +401,24 @@ pub fn stop() {
         shutdown();
     } else {
         tracing::warn!("Chromium still has live pages at process exit; skipping unsafe shutdown");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chromium_sees_no_paired_classic_bluetooth_devices() {
+        // The app gets IOBluetooth through Chromium; a unit test loads it directly.
+        let framework = c"/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth";
+        assert!(!unsafe { libc::dlopen(framework.as_ptr(), libc::RTLD_NOW) }.is_null());
+        assert!(skip_paired_bluetooth_scan());
+        let class = AnyClass::get(c"IOBluetoothDevice").unwrap();
+        let devices: *mut AnyObject = unsafe { msg_send![class, pairedDevices] };
+        assert!(devices.is_null());
+        let is_paired = class.instance_method(sel!(isPaired)).unwrap().implementation();
+        let stub = never_paired as extern "C-unwind" fn(&AnyObject, Sel) -> Bool;
+        assert_eq!(is_paired as usize, stub as usize);
     }
 }
