@@ -1126,8 +1126,11 @@ pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, 
         c.args(args);
         c
     } else {
+        let dir = cwd.map(PathBuf::from).unwrap_or_else(home);
+        // std forks to start a relative path in another folder on macOS; see `detached_command`.
+        let program = if program.is_relative() && program.components().count() > 1 { dir.join(program) } else { program };
         let mut c = crate::spawn::detached_command(program);
-        c.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home));
+        c.args(args).current_dir(dir);
         c
     };
     // Only distro listings use wsl.exe's legacy UTF-16 output. Guest programs
