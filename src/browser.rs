@@ -667,6 +667,18 @@ impl Browser {
             };
         #[cfg(not(target_os = "macos"))]
         let error = Some("Native browser panes currently require macOS.".into());
+        #[cfg(target_os = "macos")]
+        if let Some(host) = host.as_ref().map(Rc::downgrade) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(macos::rest_check()).await;
+                    let Some(host) = host.upgrade() else { break };
+                    let Ok(recording) = this.update(cx, |b, _| b.recording.get()) else { break };
+                    host.rest_if_idle(recording);
+                }
+            })
+            .detach();
+        }
         let events = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 if this
@@ -1328,7 +1340,7 @@ impl Browser {
                             .map_err(|_| "Browser pane was closed".to_string())?;
                     }
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                    let control = loop {
+                    let (control, _in_use) = loop {
                         let page = host.upgrade().ok_or("Browser pane was closed")?;
                         if page.starting() {
                             if std::time::Instant::now() >= deadline {
@@ -1339,7 +1351,7 @@ impl Browser {
                                 .timer(std::time::Duration::from_millis(25))
                                 .await;
                         } else {
-                            break page.control()?;
+                            break (page.control()?, page.in_use());
                         }
                     };
                     control.run(&name, &args, cx.background_executor()).await

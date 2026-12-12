@@ -493,5 +493,11 @@ Browser documents stay alive across tab switches; closing their pane destroys
 the native view. With the current GPUI backend, pages are temporarily hidden
 while app menus/dialogs are open so native views cannot cover those controls.
 A notification only cuts the bottom rows off the pages under it; they stay live.
+A pane that is off screen (a background tab) keeps rendering while an agent
+works in it: during each `browser.*` command, a recording or an attached
+Playwright session, and for two minutes after. Then it rests like any background
+browser tab (`document.visibilityState` is `hidden`, animation frames stop,
+timers slow down) until the next command wakes it. `browser.inspect` reports
+this as `native.resting` and does not wake the pane.
 Personal build updates are managed by `herdr-browser-update`, not the stock
 Herdr binary updater. See `personal/README.md` in the fork.

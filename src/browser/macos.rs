@@ -10,6 +10,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindow,
+    NSWindowOcclusionState,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -20,7 +21,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -1337,6 +1338,99 @@ struct TargetHost {
     container: ObjcWeak<NSView>,
     layers: CursorSlots,
     scroll_tracker: Rc<ScrollTracker>,
+    rest: Rc<Rest>,
+}
+
+/// How long a pane that is off screen keeps rendering after an agent last used
+/// it. `HERDR_BROWSER_TEST_AWAKE_MS` shortens it for tests.
+fn awake_after_use() -> Duration {
+    static AWAKE: OnceLock<Duration> = OnceLock::new();
+    *AWAKE.get_or_init(|| {
+        std::env::var("HERDR_BROWSER_TEST_AWAKE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map_or(Duration::from_secs(120), Duration::from_millis)
+    })
+}
+
+/// How often a pane checks whether it can rest.
+pub fn rest_check() -> Duration {
+    awake_after_use() / 8
+}
+
+/// Where an awake pane waits while off screen: outside the window, so it
+/// covers nothing and takes no clicks.
+const PARKED_X: f64 = -100_000.;
+
+/// Whether a pane that is off screen still renders.
+///
+/// Chromium stops rendering a page whose view is hidden, but only after it has
+/// seen that page on screen once. Panes start hidden, so one restored or opened
+/// in a background tab kept drawing 60 frames a second for good. An agent
+/// working in such a pane does need it drawing (screenshots, recordings, pages
+/// that wait on animation frames), so a pane rests only once agents leave it
+/// alone, and wakes when one returns.
+struct Rest {
+    container: Retained<NSView>,
+    window: Retained<NSWindow>,
+    shown: Cell<bool>,
+    /// Chromium was told this page is hidden.
+    resting: Cell<bool>,
+    in_use: Cell<u32>,
+    used: Cell<Instant>,
+}
+
+impl Rest {
+    fn wanted(&self) -> bool {
+        self.in_use.get() > 0 || self.used.get().elapsed() < awake_after_use()
+    }
+    fn park(&self) {
+        let size = self.container.frame().size;
+        self.container.setFrame(NSRect::new(NSPoint::new(PARKED_X, 0.), size));
+    }
+    /// An agent is using the pane.
+    fn touch(&self) {
+        self.used.set(Instant::now());
+        if self.resting.replace(false) && !self.shown.get() {
+            self.park();
+            self.container.setHidden(false);
+        }
+    }
+    /// The pane left the screen.
+    fn leave(&self) {
+        if self.wanted() {
+            self.park();
+        } else {
+            self.container.setHidden(true);
+            self.resting.set(true);
+        }
+    }
+    fn rest(&self, held: bool) {
+        if held || self.shown.get() || self.resting.get() || self.wanted() {
+            return;
+        }
+        if self.container.isHidden() {
+            // Never on screen yet: Chromium heeds the hide only after one
+            // unhide in a window that is itself visible.
+            if !self.window.occlusionState().contains(NSWindowOcclusionState::Visible) {
+                return;
+            }
+            self.park();
+            self.container.setHidden(false);
+        }
+        self.container.setHidden(true);
+        self.resting.set(true);
+    }
+}
+
+/// Keeps a pane rendering while a command runs in it.
+pub struct InUse(Rc<Rest>);
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.in_use.set(self.0.in_use.get() - 1);
+        self.0.used.set(Instant::now());
+    }
 }
 
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
@@ -1353,7 +1447,7 @@ pub struct Host {
     container: Retained<NSView>,
     parent: Retained<NSView>,
     window: Retained<NSWindow>,
-    shown: Cell<bool>,
+    rest: Rc<Rest>,
     allowed: Rc<Cell<bool>>,
     find_open: Rc<Cell<bool>>,
     bounds: Cell<Option<[f64; 4]>>,
@@ -1845,7 +1939,10 @@ pub(super) fn move_pointer_for_target(target_id: &str, update: PointerUpdate<'_>
             .borrow()
             .iter()
             .find(|h| h.target_id.borrow().as_deref() == Some(target_id))
-            .and_then(|h| Some((h.container.load()?, h.layers.clone(), h.scroll_tracker.clone())))
+            .and_then(|h| {
+                h.rest.touch();
+                Some((h.container.load()?, h.layers.clone(), h.scroll_tracker.clone()))
+            })
     });
     let Some((container, layers, scroll_tracker)) = matched else {
         return false;
@@ -2457,6 +2554,14 @@ impl Host {
         );
         let target_id = Rc::new(RefCell::new(None));
         let target_page = Rc::new(Cell::new(false));
+        let rest = Rc::new(Rest {
+            container: container.clone(),
+            window: native_window.clone(),
+            shown: Cell::new(false),
+            resting: Cell::new(false),
+            in_use: Cell::new(0),
+            used: Cell::new(Instant::now()),
+        });
         TARGET_HOSTS.with(|hosts| {
             hosts.borrow_mut().push(TargetHost {
                 id,
@@ -2464,6 +2569,7 @@ impl Host {
                 container: ObjcWeak::from_retained(&container),
                 layers: layers.clone(),
                 scroll_tracker: scroll_tracker.clone(),
+                rest: rest.clone(),
             });
         });
         Ok(Self {
@@ -2478,7 +2584,7 @@ impl Host {
             container,
             parent,
             window: native_window,
-            shown: Cell::new(false),
+            rest,
             allowed,
             find_open,
             bounds: Cell::new(None),
@@ -2562,9 +2668,23 @@ impl Host {
             self.focus_pending.set(true);
             self.focus_parent();
         }
-        if !allowed && self.shown.replace(false) {
-            self.container.setHidden(true);
+        if !allowed && self.rest.shown.replace(false) {
+            self.rest.leave();
         }
+    }
+    /// Wakes the pane for a command and keeps it rendering until the guard drops.
+    pub fn in_use(&self) -> InUse {
+        self.rest.touch();
+        self.rest.in_use.set(self.rest.in_use.get() + 1);
+        InUse(self.rest.clone())
+    }
+    /// Stops rendering once the pane is off screen and no agent is using it.
+    pub fn rest_if_idle(&self, recording: bool) {
+        if self.closing.get() || self.browser.borrow().is_none() {
+            return;
+        }
+        let attached = self.target_id.borrow().as_deref().is_some_and(super::cdp::attached);
+        self.rest.rest(recording || attached);
     }
     pub fn place(&self, bounds: Bounds<Pixels>, allowed: bool, clear: &[super::ClearCutout]) {
         let rect = [
@@ -2619,9 +2739,10 @@ impl Host {
         }
         let prev_bounds = self.bounds.replace(Some(rect));
         self.focus_gate.store(true, Ordering::Relaxed);
-        let became_shown = !self.shown.replace(true);
+        let became_shown = !self.rest.shown.replace(true);
         if became_shown {
             self.container.setHidden(false);
+            self.rest.resting.set(false);
         }
         let next_mask = (rect[2], rect[3], local_cutouts);
         let mask_changed = self.mask_state.borrow().as_ref() != Some(&next_mask);
@@ -2644,10 +2765,10 @@ impl Host {
         focused(&self.container, &self.window)
     }
     pub fn is_focused(&self) -> bool {
-        self.shown.get() && self.is_native_focused()
+        self.rest.shown.get() && self.is_native_focused()
     }
     pub fn focus(&self) {
-        if self.shown.get() {
+        if self.rest.shown.get() {
             if let Some(host) = self.browser.borrow().as_ref().and_then(|b| b.host()) {
                 host.set_focus(1);
             }
@@ -2665,6 +2786,7 @@ impl Host {
             .as_ref()
             .and_then(|b| b.main_frame())
             .ok_or_else(|| anyhow::anyhow!("Browser is closed"))?;
+        self.rest.touch();
         frame.load_url(Some(&url.into()));
         Ok(())
     }
@@ -2688,6 +2810,7 @@ impl Host {
     pub fn command(&self, command: &str) -> Result<(), String> {
         let browser = self.browser.borrow();
         let browser = browser.as_ref().ok_or("Browser is closed")?;
+        self.rest.touch();
         match command {
             "browser.back" => browser.go_back(),
             "browser.forward" => browser.go_forward(),
@@ -2744,7 +2867,7 @@ impl Host {
             "agents": agents,
         });
         drop(slots);
-        json!({"url":page_url(browser), "bounds":self.bounds.get(), "shown":self.shown.get(), "cut":self.cut.get(), "focused":self.is_focused(), "window":self.window.windowNumber(), "scale_factor":self.window.backingScaleFactor(), "window_visible":self.window.isVisible(), "window_key":self.window.isKeyWindow(), "parent_hidden":self.parent.isHidden(), "parent_bounds":[self.parent.bounds().size.width,self.parent.bounds().size.height], "can_go_back":browser.is_some_and(|b| b.can_go_back() != 0), "can_go_forward":browser.is_some_and(|b| b.can_go_forward() != 0), "active_browsers":runtime::ACTIVE.load(Ordering::Relaxed), "pump_ticks":runtime::TICKS.load(Ordering::Relaxed), "agent_cursors":agent_cursors})
+        json!({"url":page_url(browser), "bounds":self.bounds.get(), "shown":self.rest.shown.get(), "resting":self.rest.resting.get(), "cut":self.cut.get(), "focused":self.is_focused(), "window":self.window.windowNumber(), "scale_factor":self.window.backingScaleFactor(), "window_visible":self.window.isVisible(), "window_key":self.window.isKeyWindow(), "parent_hidden":self.parent.isHidden(), "parent_bounds":[self.parent.bounds().size.width,self.parent.bounds().size.height], "can_go_back":browser.is_some_and(|b| b.can_go_back() != 0), "can_go_forward":browser.is_some_and(|b| b.can_go_forward() != 0), "active_browsers":runtime::ACTIVE.load(Ordering::Relaxed), "pump_ticks":runtime::TICKS.load(Ordering::Relaxed), "agent_cursors":agent_cursors})
     }
 }
 impl Drop for Host {

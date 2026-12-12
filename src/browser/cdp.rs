@@ -93,6 +93,16 @@ pub fn reserved() -> bool {
     PIPE.get().is_some()
 }
 
+/// Whether a Playwright client holds a session on this page. Its waits poll
+/// inside the page without sending anything, so the pane must keep rendering.
+pub fn attached(target: &str) -> bool {
+    BRIDGE
+        .get()
+        .and_then(|bridge| bridge.as_ref().ok())
+        .and_then(|bridge| bridge.router.lock().ok().map(|router| router.attached(target)))
+        .unwrap_or(false)
+}
+
 /// Start (once) and return the guarded endpoint for this agent profile.
 /// `pane` is the agent pane asking; Playwright's new pages open beside it.
 /// `caller` / `label` bind the minted token to that agent's cursor color and badge across reconnects.
@@ -981,6 +991,10 @@ impl Router {
         outs
     }
 
+    fn attached(&self, target: &str) -> bool {
+        self.targets.values().any(|held| held == target)
+    }
+
     /// A detached session and everything attached under it stop being admitted.
     fn forget(&mut self, session: &str) {
         let children: Vec<String> = self.parent.iter().filter(|(_, p)| *p == session).map(|(c, _)| c.clone()).collect();
@@ -1088,6 +1102,10 @@ mod tests {
         assert_eq!(sent(&page)["sessionId"], "A1");
         let reply = r.from_browser(json!({"id": sent(&page)["id"], "sessionId": "A1", "result": {}}));
         assert_eq!(reply, vec![Out::Client(1, json!({"id": 3, "sessionId": "A1", "result": {}}))]);
+
+        assert!(r.attached("TA") && !r.attached("TP"));
+        r.disconnect(1);
+        assert!(!r.attached("TA"));
     }
 
     #[test]
