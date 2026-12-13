@@ -116,18 +116,25 @@ export default class Tabs extends View {
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
+    // Read panes once per render: every host read copies the full pane list into JS.
+    const allPanes = panes();
+    const leadByTab = new Map();
+    for (const p of allPanes) {
+      const current = leadByTab.get(p.tab);
+      if (!current || (!current.program?.agent && p.program?.agent)) leadByTab.set(p.tab, p);
+    }
     const stop = (_e, cx) => cx.stop_propagation();
-    const pinned = shared("tabs.pinned") ?? [];
+    const pinnedSet = new Set(shared("tabs.pinned") ?? []);
     const paneDrag = shared("pane.drag");
     const canDropPane = Boolean(paneDrag && (paneDrag.machine ?? null) === (space?.machine ?? null));
-    const canPopPane = canDropPane && panes().filter(p => p.tab === paneDrag.tab).length > 1;
+    const canPopPane = canDropPane && allPanes.filter(p => p.tab === paneDrag.tab).length > 1;
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const item = (c, i) => {
-      const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
+      const lead = leadByTab.get(c.id);
       const program = lead?.program, browser = lead?.mod === "native-browser";
       const name = label(c, lead);
-      const pin = pinned.includes(c.id);
+      const pin = pinnedSet.has(c.id);
       const paneTarget = canDropPane && paneDrag.tab !== c.id;
       return h_flex().id(`tab-${c.id}`).h(29).px(pin ? 9 : 10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
         // A rename or status dot on this or an earlier tab can push the active one out.

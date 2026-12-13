@@ -132,6 +132,7 @@ struct Calls {
     unexpected: Vec<String>,
     effects: Vec<(String, Vec<Value>)>,
     shared: BTreeMap<String, Value>,
+    reads: BTreeMap<String, usize>,
 }
 
 fn updates(app: &str, core: &str) -> Value {
@@ -192,7 +193,12 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     let settings_frame = values.contains_key("unavailableLayoutOptions");
     let mut module = HostModule::new("herdr");
     for (name, value) in values {
-        module = module.function(name, move |_| Ok(to_host(&value)));
+        let calls = calls.clone();
+        let key = name.clone();
+        module = module.function(name, move |_| {
+            *calls.borrow_mut().reads.entry(key.clone()).or_default() += 1;
+            Ok(to_host(&value))
+        });
     }
     module = module.function("feedbackPreview", |a| {
         Ok(to_host(
@@ -2111,4 +2117,178 @@ fn dragging_spaces_reorders_in_real_gpui_sidebar(cx: &mut TestAppContext) {
         pad_drop_effects,
         vec![("run".into(), vec![json!("space.move"), json!({"id": "s3", "index": 1})])]
     );
+}
+
+#[gpui::test]
+fn tabs_reads_panes_once_and_renders_many_tabs_within_budget(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let program = json!({
+        "key": "antigravity",
+        "name": "Antigravity",
+        "icon": "icons/antigravity.svg",
+        "tint": false,
+        "tile": "#334455",
+        "color": "#aabbcc",
+        "shell": false,
+        "agent": true
+    });
+    let mut tabs = Vec::new();
+    let mut panes = Vec::new();
+    for i in 1..=43 {
+        let tab_id = format!("tab{i}");
+        let is_agent = i <= 10;
+        tabs.push(json!({
+            "id": tab_id,
+            "index": i,
+            "name": if is_agent { format!("agent-{i}") } else { format!("Site {i}") },
+            "named": is_agent,
+            "active": i == 1,
+            "status": if is_agent && i % 3 == 0 { "working" } else { "idle" },
+            "panes": 1,
+            "zoomed": false,
+            "settled": false,
+            "settled_at": null,
+            "changed_at": null,
+            "working_since": null
+        }));
+        if is_agent {
+            panes.push(json!({
+                "pane": format!("p{i}"),
+                "terminal": format!("t{i}"),
+                "tab": tab_id,
+                "title": format!("Agent task {i}"),
+                "name": null,
+                "cwd": "/Users/james/dev/project",
+                "branch": "main",
+                "status": if i % 3 == 0 { "working" } else { "idle" },
+                "app": "antigravity",
+                "program": program,
+                "focused": i == 1,
+                "zoomed": false,
+                "movable": true,
+                "program_background": null,
+                "scroll": {"total": 1000, "offset": 960, "len": 40, "from_bottom": 0}
+            }));
+        } else {
+            panes.push(json!({
+                "pane": format!("p{i}"),
+                "terminal": null,
+                "mod": "native-browser",
+                "tab": tab_id,
+                "title": format!("Example Page {i}"),
+                "name": null,
+                "url": format!("https://example.com/page/{i}"),
+                "icon": "mods/native-browser/browser.svg",
+                "icon_tint": true,
+                "icon_color": null,
+                "focused": false,
+                "zoomed": false,
+                "movable": true,
+                "program_background": null
+            }));
+        }
+    }
+    for i in 44..=82 {
+        panes.push(json!({
+            "pane": format!("p{i}"),
+            "terminal": format!("t{i}"),
+            "tab": format!("other-tab-{i}"),
+            "title": format!("Worker {i}"),
+            "name": null,
+            "cwd": "/Users/james/dev/other",
+            "branch": "main",
+            "status": "idle",
+            "app": "antigravity",
+            "program": program,
+            "focused": false,
+            "zoomed": false,
+            "movable": true,
+            "program_background": null,
+            "scroll": {"total": 200, "offset": 160, "len": 40, "from_bottom": 0}
+        }));
+    }
+
+    // Also test a split tab where a non-agent pane precedes two agent panes:
+    // the first agent pane must win as the tab lead.
+    panes.push(json!({
+        "pane": "p11-agent-1",
+        "terminal": "t11-a1",
+        "tab": "tab11",
+        "title": "First agent",
+        "name": null,
+        "cwd": "/Users/james/dev/project",
+        "branch": "main",
+        "status": "working",
+        "app": "antigravity",
+        "program": program,
+        "focused": false,
+        "zoomed": false,
+        "movable": true,
+        "program_background": null
+    }));
+    panes.push(json!({
+        "pane": "p11-agent-2",
+        "terminal": "t11-a2",
+        "tab": "tab11",
+        "title": "Second agent",
+        "name": null,
+        "cwd": "/Users/james/dev/project",
+        "branch": "main",
+        "status": "idle",
+        "app": "antigravity",
+        "program": program,
+        "focused": false,
+        "zoomed": false,
+        "movable": true,
+        "program_background": null
+    }));
+
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("spaces".into(), json!([
+        {"id":"s1","index":1,"name":"~","named":false,"folder":"/Users/james","machine":null,"branch":null,"active":true,"status":"working","tabs":tabs}
+    ]));
+    values.insert("panes".into(), Value::Array(panes));
+
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store-tabs.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(values, calls.clone()))
+        .unwrap();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let (result, render_elapsed) = window
+        .update(cx, |_, window, cx| {
+            let mut session = DescriptionSession::load(
+                runtime,
+                staged.0.join("mods/tabs"),
+                policy,
+                window,
+                cx,
+            )
+            .unwrap();
+            let render_started = Instant::now();
+            let tree = session.describe(window, cx);
+            let render_elapsed = render_started.elapsed();
+            window.remove_window();
+            (tree, render_elapsed)
+        })
+        .unwrap();
+    let reads = calls.borrow().reads.get("panes").copied().unwrap_or(0);
+    assert!(
+        result.is_ok(),
+        "tabs render failed after {render_elapsed:?} with {reads} panes() calls: {:?}",
+        result.err()
+    );
+    assert!(
+        reads <= 1,
+        "tabs render must read panes() at most once, got {reads} reads in {render_elapsed:?}"
+    );
+    let tree = result.unwrap();
+    assert!(tree.contains("tab-tab1") && tree.contains("tab-tab43"), "all tabs must render");
+    assert!(tree.contains("Example Page 12"), "browser tab label must render");
+    // tab11 had a non-agent browser pane first, then two agents: first agent must win.
+    assert!(tree.contains("First agent"), "agent pane must beat earlier non-agent pane: {tree}");
+    assert!(!tree.contains("Second agent"), "first agent pane must beat later agent pane");
 }

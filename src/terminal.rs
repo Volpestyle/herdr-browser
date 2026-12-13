@@ -126,13 +126,13 @@ pub struct ScrollMetrics {
 }
 
 impl ScrollMetrics {
-    pub fn json(self) -> Value {
-        json!({
-            "total": self.total,
-            "offset": self.offset,
-            "len": self.len,
-            "from_bottom": self.from_bottom,
-        })
+    pub fn host_value(self) -> herdr_shell::HostValue {
+        herdr_shell::HostValue::Object(vec![
+            ("total".into(), herdr_shell::HostValue::Number(self.total as f64)),
+            ("offset".into(), herdr_shell::HostValue::Number(self.offset as f64)),
+            ("len".into(), herdr_shell::HostValue::Number(self.len as f64)),
+            ("from_bottom".into(), herdr_shell::HostValue::Number(self.from_bottom as f64)),
+        ])
     }
 }
 

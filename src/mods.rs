@@ -931,25 +931,71 @@ fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot)
             return to_host(f(&snapshot));
         }
         // Output and resizing change these numbers without invalidating mods.
-        let mut panes = snapshot.panes.clone();
-        for pane in panes.as_array_mut().into_iter().flatten() {
-            let id = pane["pane"].as_str().unwrap_or_default();
-            let background = snapshot.program_backgrounds.get(id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
-            pane["program_background"] = json!(background);
-        }
+        let Some(panes) = snapshot.panes.as_array() else {
+            return to_host(&snapshot.panes);
+        };
+        let mut scrolls: Vec<Option<Option<crate::terminal::ScrollMetrics>>> = Vec::new();
         herdr_shell::with_current_app(|cx| {
             PANE_VIEWS.with_borrow(|views| {
-                for pane in panes.as_array_mut().into_iter().flatten() {
-                    let id = pane["pane"].as_str().unwrap_or_default();
-                    let view = views.get(&format!("{id}#swap")).and_then(|v| v.upgrade())
-                        .or_else(|| views.get(id).and_then(|v| v.upgrade()));
-                    if let Some(view) = view {
-                        pane["scroll"] = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
-                    }
+                if views.is_empty() {
+                    return;
+                }
+                let has_swaps = views.keys().any(|k| k.ends_with("#swap"));
+                let mut swap_key = String::new();
+                scrolls.reserve(panes.len());
+                for pane in panes {
+                    let id = pane.get("pane").and_then(Value::as_str).unwrap_or_default();
+                    let swap = if has_swaps {
+                        swap_key.clear();
+                        swap_key.push_str(id);
+                        swap_key.push_str("#swap");
+                        views.get(swap_key.as_str()).and_then(|v| v.upgrade())
+                    } else {
+                        None
+                    };
+                    let view = swap.or_else(|| views.get(id).and_then(|v| v.upgrade()));
+                    scrolls.push(view.map(|view| view.read(cx).scroll_metrics()));
                 }
             });
         });
-        to_host(&panes)
+        let mut out = Vec::with_capacity(panes.len());
+        for (i, pane) in panes.iter().enumerate() {
+            let Some(map) = pane.as_object() else {
+                out.push(to_host(pane));
+                continue;
+            };
+            let id = map.get("pane").and_then(Value::as_str).unwrap_or_default();
+            let mut background = Some(
+                snapshot
+                    .program_backgrounds
+                    .get(id)
+                    .map(|&crate::vt::Rgb(r, g, b)| HostValue::Str(format!("#{r:02x}{g:02x}{b:02x}")))
+                    .unwrap_or(HostValue::Null),
+            );
+            let mut scroll = scrolls.get(i).copied().flatten().map(|metrics| {
+                metrics.map_or(HostValue::Null, crate::terminal::ScrollMetrics::host_value)
+            });
+            let mut fields = Vec::with_capacity(map.len() + 2);
+            for (k, v) in map {
+                if k == "program_background" && let Some(bg) = background.take() {
+                    fields.push((k.clone(), bg));
+                    continue;
+                }
+                if k == "scroll" && let Some(sc) = scroll.take() {
+                    fields.push((k.clone(), sc));
+                    continue;
+                }
+                fields.push((k.clone(), to_host(v)));
+            }
+            if let Some(bg) = background.take() {
+                fields.push(("program_background".into(), bg));
+            }
+            if let Some(sc) = scroll.take() {
+                fields.push(("scroll".into(), sc));
+            }
+            out.push(HostValue::Object(fields));
+        }
+        HostValue::Array(out)
     })
 }
 
@@ -2190,12 +2236,15 @@ mod tests {
     #[test]
     fn panes_expose_program_background_without_a_window_scope() {
         std::thread::spawn(|| {
-            publish_panes(json!([{"pane":"p1"}, {"pane":"p2"}]));
+            publish_panes(json!([
+                {"pane":"p1", "title":"first", "program_background":"#000000"},
+                {"pane":"p2", "title":"second"},
+            ]));
             assert!(publish_pane_program_background("p1", Some(crate::vt::Rgb(24, 87, 149))));
             let panes = read(&RefCell::new(LiveReads::default()), "panes", |s| &s.panes);
             assert_eq!(panes, to_host(&json!([
-                {"pane":"p1", "program_background":"#185795"},
-                {"pane":"p2", "program_background":null},
+                {"pane":"p1", "title":"first", "program_background":"#185795"},
+                {"pane":"p2", "title":"second", "program_background":null},
             ])));
         }).join().unwrap();
     }
