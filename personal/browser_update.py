@@ -513,8 +513,9 @@ def build_candidate(tag, state, *, force=False, engine=None):
                            output=child_log, timeout=1800)
                 build_step(['cargo', 'test', '--locked', '--bin', 'herdr-app', '--no-run'], cwd=tree, env=environment,
                            output=child_log, timeout=1800)
+                # 792 tests run serially (--test-threads=1) now exceed 120 s on a busy Mac.
                 build_step(['cargo', 'test', '--locked', '--bin', 'herdr-app', '--', '--test-threads=1'], cwd=tree, env=environment,
-                           output=child_log, timeout=120)
+                           output=child_log, timeout=600)
                 about = ROOT / '.local/tools/cargo-about/cargo-about'
                 if about.exists(): environment['CARGO_ABOUT'] = str(about)
                 # 13 s at normal priority; 177 s was measured at the watcher's background
