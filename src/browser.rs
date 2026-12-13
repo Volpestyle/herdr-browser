@@ -7,8 +7,12 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+pub mod history;
+pub mod history_ui;
 pub mod icons;
 pub mod markdown;
+pub use history::{BrowserHistory, ClosedBrowser, ClosedBrowsers};
+pub use history_ui::{HISTORY_MOD, HistoryView};
 pub use icons::{pane_icon, site_icon};
 #[cfg(target_os = "macos")]
 pub mod cdp;
@@ -148,18 +152,20 @@ fn same_host(a: &str, b: &str) -> bool {
     matches!((host(a), host(b)), (Some(ha), Some(hb)) if ha == hb)
 }
 
-fn is_web_url(url: &str) -> bool {
+pub(crate) fn is_web_url(url: &str) -> bool {
     url::Url::parse(url.trim())
         .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
 }
 
 /// Persisted browser state that lives beside `hc`'s shared layout document
 /// (terminal -> last opened browser pane bindings so running agents keep their
-/// default pane across app restarts).
+/// default pane across app restarts, plus recently closed browser tabs/panes).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionState {
     #[serde(default)]
     pub openers: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub closed: Vec<ClosedBrowser>,
 }
 
 impl SessionState {
@@ -539,8 +545,13 @@ fn notice_auto_dismisses(message: &str) -> bool {
 pub struct Browser {
     pane: String,
     profile: String,
+    markdown_path: Option<String>,
     markdown_url: Option<String>,
     input: Entity<InputState>,
+    suggestions_open: bool,
+    suggestions: Vec<history::Suggestion>,
+    suggestion_index: Option<usize>,
+    suppress_input_change: bool,
     find_input: Entity<InputState>,
     find_open: bool,
     find_query: String,
@@ -574,46 +585,74 @@ impl EventEmitter<BrowserEvent> for Browser {}
 
 impl Browser {
     pub fn new(pane: &str, props: &Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (url, initial_title, markdown_url) = match props.get("markdown_path").and_then(Value::as_str) {
-            Some(path) => match markdown::open(path) {
-                Ok(preview) => (preview.url.clone(), preview.title, Some(preview.url)),
-                Err(_) => (
-                    props
-                        .get("url")
+        let (url, initial_title, markdown_path, markdown_url) =
+            match props.get("markdown_path").and_then(Value::as_str) {
+                Some(path) => match markdown::open(path) {
+                    Ok(preview) => (
+                        preview.url.clone(),
+                        preview.title,
+                        Some(preview.path),
+                        Some(preview.url),
+                    ),
+                    Err(_) => (
+                        props
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .and_then(|u| address(u).ok())
+                            .unwrap_or_else(|| "about:blank".into()),
+                        "Markdown".into(),
+                        Some(path.to_owned()),
+                        None,
+                    ),
+                },
+                None => {
+                    let url = address(
+                        props
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("https://www.google.com"),
+                    )
+                    .unwrap_or_else(|_| "about:blank".into());
+                    let label = props
+                        .get("title")
                         .and_then(Value::as_str)
-                        .and_then(|u| address(u).ok())
-                        .unwrap_or_else(|| "about:blank".into()),
-                    "Markdown".into(),
-                    None,
-                ),
-            },
-            None => {
-                let url = address(
-                    props
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("https://www.google.com"),
-                )
-                .unwrap_or_else(|_| "about:blank".into());
-                let label = props
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty() && *t != "Browser" && *t != "about:blank")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| url_label(&url));
-                (url, label, None)
-            }
-        };
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty() && *t != "Browser" && *t != "about:blank")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| url_label(&url));
+                    (url, label, None, None)
+                }
+            };
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter an address"));
         input.update(cx, |i, cx| i.set_value(url.clone(), window, cx));
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let text = this.input.read(cx).value().to_string();
-                let _ = this.navigate(&text, window, cx);
+        let subscription = cx.subscribe_in(&input, window, |this, input, event, window, cx| match event {
+            InputEvent::Change => {
+                if !this.suppress_input_change {
+                    let text = input.read(cx).value().to_string();
+                    this.update_suggestions(&text, cx);
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                let target = this
+                    .suggestions_open
+                    .then_some(this.suggestion_index)
+                    .flatten()
+                    .and_then(|i| this.suggestions.get(i))
+                    .map(|s| s.url.clone())
+                    .unwrap_or_else(|| this.input.read(cx).value().to_string());
+                this.close_suggestions();
+                let _ = this.navigate(&target, window, cx);
                 this.focus_page();
             }
+            InputEvent::Blur => {
+                if this.suggestions_open {
+                    this.close_suggestions();
+                    cx.notify();
+                }
+            }
+            _ => {}
         });
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in page"));
         let find_subscription =
@@ -646,6 +685,9 @@ impl Browser {
         });
         if !cx.has_global::<Favorites>() {
             cx.set_global(Favorites::load());
+        }
+        if !cx.has_global::<BrowserHistory>() {
+            cx.set_global(BrowserHistory::default());
         }
         let favorites = cx.observe_global::<Favorites>(|_, cx| cx.notify());
         if !cx.has_global::<MediaPermissions>() {
@@ -692,8 +734,13 @@ impl Browser {
         Self {
             pane: pane.into(),
             profile,
+            markdown_path,
             markdown_url,
             input,
+            suggestions_open: false,
+            suggestions: Vec::new(),
+            suggestion_index: None,
+            suppress_input_change: false,
             find_input,
             find_open: false,
             find_query: String::new(),
@@ -726,6 +773,96 @@ impl Browser {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn closed_snapshot(
+        &self,
+        space: Option<String>,
+        tab_name: Option<String>,
+    ) -> ClosedBrowser {
+        let on_markdown = self
+            .markdown_url
+            .as_deref()
+            .is_some_and(|md| same_host(&self.url, md));
+        ClosedBrowser {
+            url: self.url.clone(),
+            title: self.display_title(),
+            profile: self.profile.clone(),
+            markdown_path: on_markdown.then(|| self.markdown_path.clone()).flatten(),
+            space,
+            tab_name,
+            closed_at_ms: history::now_ms(),
+        }
+    }
+
+    fn set_input_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.suppress_input_change = true;
+        self.input.update(cx, |i, cx| i.set_value(url, window, cx));
+        self.suppress_input_change = false;
+    }
+
+    fn close_suggestions(&mut self) {
+        self.suggestions_open = false;
+        self.suggestions.clear();
+        self.suggestion_index = None;
+    }
+
+    fn update_suggestions(&mut self, query: &str, cx: &mut Context<Self>) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || trimmed == self.url {
+            self.close_suggestions();
+            return;
+        }
+        let favorites: Vec<(String, String)> = cx
+            .global::<Favorites>()
+            .0
+            .iter()
+            .map(|f| (f.title.clone(), f.url.clone()))
+            .collect();
+        let closed: Vec<ClosedBrowser> = if cx.has_global::<ClosedBrowsers>() {
+            cx.global::<ClosedBrowsers>()
+                .0
+                .iter()
+                .filter(|c| c.profile == self.profile)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let entries = cx.update_global::<BrowserHistory, _>(|h, _| {
+            h.entries(&self.profile, false).to_vec()
+        });
+        let matches = history::rank_suggestions(trimmed, &favorites, &closed, &entries, 8);
+        self.suggestions = matches;
+        self.suggestions_open = !self.suggestions.is_empty();
+        self.suggestion_index = None;
+    }
+
+    fn open_default_suggestions(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value().to_string();
+        let effective = if query.trim() == self.url { "" } else { query.trim() };
+        let favorites: Vec<(String, String)> = cx
+            .global::<Favorites>()
+            .0
+            .iter()
+            .map(|f| (f.title.clone(), f.url.clone()))
+            .collect();
+        let closed: Vec<ClosedBrowser> = if cx.has_global::<ClosedBrowsers>() {
+            cx.global::<ClosedBrowsers>()
+                .0
+                .iter()
+                .filter(|c| c.profile == self.profile)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let entries = cx.update_global::<BrowserHistory, _>(|h, _| {
+            h.entries(&self.profile, false).to_vec()
+        });
+        self.suggestions = history::rank_suggestions(effective, &favorites, &closed, &entries, 8);
+        self.suggestions_open = !self.suggestions.is_empty();
+        self.suggestion_index = self.suggestions_open.then_some(0);
     }
 
     /// Snapshot of `Content::Mod.props` to persist across app restarts.
@@ -865,8 +1002,7 @@ impl Browser {
                     self.find_final = false;
                 }
                 if !self.input.read(cx).focus_handle(cx).is_focused(window) {
-                    self.input
-                        .update(cx, |i, cx| i.set_value(self.url.clone(), window, cx));
+                    self.set_input_url(self.url.clone(), window, cx);
                 }
                 if url_changed {
                     cx.emit(BrowserEvent::MetaChanged);
@@ -876,9 +1012,20 @@ impl Browser {
                 self.loading = false;
                 let url_changed = self.url != url;
                 self.url = url;
+                let on_markdown = self
+                    .markdown_url
+                    .as_deref()
+                    .is_some_and(|md| same_host(&self.url, md));
+                if !on_markdown {
+                    let profile = self.profile.clone();
+                    let loaded_url = self.url.clone();
+                    let title = self.title.clone();
+                    cx.update_global::<BrowserHistory, _>(|h, _| {
+                        h.record_visit(&profile, &loaded_url, &title);
+                    });
+                }
                 if !self.input.read(cx).focus_handle(cx).is_focused(window) {
-                    self.input
-                        .update(cx, |i, cx| i.set_value(self.url.clone(), window, cx));
+                    self.set_input_url(self.url.clone(), window, cx);
                 }
                 if self.find_open && !self.find_query.is_empty() {
                     self.run_find(true, false);
@@ -896,6 +1043,18 @@ impl Browser {
             Event::Title(title) => {
                 if self.title != title {
                     self.title = title;
+                    let on_markdown = self
+                        .markdown_url
+                        .as_deref()
+                        .is_some_and(|md| same_host(&self.url, md));
+                    if !on_markdown {
+                        let profile = self.profile.clone();
+                        let current_url = self.url.clone();
+                        let current_title = self.title.clone();
+                        cx.update_global::<BrowserHistory, _>(|h, _| {
+                            h.update_title(&profile, &current_url, &current_title);
+                        });
+                    }
                     cx.emit(BrowserEvent::MetaChanged);
                 }
             }
@@ -1264,8 +1423,8 @@ impl Browser {
             self.find_matches = None;
             self.find_final = false;
         }
-        self.input
-            .update(cx, |i, cx| i.set_value(url.clone(), window, cx));
+        self.close_suggestions();
+        self.set_input_url(url.clone(), window, cx);
         cx.emit(BrowserEvent::MetaChanged);
         cx.notify();
         Ok(json!({"url":url}))
@@ -1527,6 +1686,7 @@ impl Render for Browser {
                 .child(button("browser-reload", "↻", "browser.reload"))
                 .child(
                     div()
+                        .id("browser-address-box")
                         .flex_1()
                         .min_w_0()
                         .h(px(30.))
@@ -1538,6 +1698,42 @@ impl Render for Browser {
                         .border_1()
                         .border_color(color("border"))
                         .text_size(px(13.))
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "down" => {
+                                    if !this.suggestions_open {
+                                        this.open_default_suggestions(cx);
+                                    } else if !this.suggestions.is_empty() {
+                                        this.suggestion_index = Some(match this.suggestion_index {
+                                            None => 0,
+                                            Some(i) => (i + 1).min(this.suggestions.len() - 1),
+                                        });
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                "up" if this.suggestions_open => {
+                                    this.suggestion_index = match this.suggestion_index {
+                                        Some(0) | None => None,
+                                        Some(i) => Some(i - 1),
+                                    };
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                "escape" => {
+                                    if this.suggestions_open {
+                                        this.close_suggestions();
+                                    } else {
+                                        let url = this.url.clone();
+                                        this.set_input_url(url, window, cx);
+                                        this.focus_page();
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                _ => {}
+                            }
+                        }))
                         .child(Input::new(&self.input)),
                 )
                 .child({
@@ -1556,6 +1752,26 @@ impl Render for Browser {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_favorite(cx)))
                         .child(if starred { "★" } else { "☆" })
                 })
+                .child(
+                    div()
+                        .id("browser-history")
+                        .w(px(30.))
+                        .h(px(30.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_color(color("muted"))
+                        .hover(|s| s.bg(color("hover")).text_color(color("foreground")))
+                        .on_click(|_, _, _| {
+                            crate::mods::request(crate::mods::Request::Run {
+                                name: "browser.history".into(),
+                                args: Value::Null,
+                            });
+                        })
+                        .child(svg().path("mods/native-browser/history.svg").size(px(14.))),
+                )
                 .children(self.active_media_pills(cx).into_iter().enumerate().map(
                     |(i, (origin, audio, video, allowed))| {
                         let label = match (video, allowed) {
@@ -1761,12 +1977,106 @@ impl Render for Browser {
                         .child("×"),
                 )
         });
+        let suggestions_bar = (self.suggestions_open && !self.suggestions.is_empty()).then(|| {
+            let selected = self.suggestion_index;
+            div()
+                .id("browser-suggestions")
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .py(px(4.))
+                .px(px(8.))
+                .bg(color("popover"))
+                .border_b_1()
+                .border_color(color("border"))
+                .children(self.suggestions.iter().enumerate().map(|(i, s)| {
+                    let url = s.url.clone();
+                    let icon = site_icon(&s.url);
+                    let icon_el: AnyElement = if icon.tint {
+                        svg()
+                            .path(icon.path)
+                            .size(px(13.))
+                            .flex_none()
+                            .text_color(
+                                icon.color
+                                    .and_then(crate::settings::parse_hex)
+                                    .unwrap_or_else(|| color("muted")),
+                            )
+                            .into_any_element()
+                    } else {
+                        img(crate::mods::app_dir().join(icon.path))
+                            .w(px(13.))
+                            .h(px(13.))
+                            .flex_none()
+                            .into_any_element()
+                    };
+                    let badge = match s.kind {
+                        history::SuggestionKind::Favorite => Some("★"),
+                        history::SuggestionKind::Closed => Some("Closed"),
+                        history::SuggestionKind::History => None,
+                    };
+                    div()
+                        .id(("browser-suggestion", i))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .when(selected == Some(i), |el| el.bg(color("selected")))
+                        .hover(|st| st.bg(color("hover")))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.close_suggestions();
+                                if this.navigate(&url, window, cx).is_ok() {
+                                    this.focus_page();
+                                }
+                            }),
+                        )
+                        .child(icon_el)
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(320.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(color("foreground"))
+                                .child(s.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5))
+                                .text_color(color("dim"))
+                                .child(history::shorten_url(&s.url)),
+                        )
+                        .when_some(badge, |el, b| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(color("muted"))
+                                    .child(b),
+                            )
+                        })
+                }))
+        });
         div()
             .size_full()
             .flex()
             .flex_col()
             .text_color(color("foreground"))
             .child(toolbar)
+            .when_some(suggestions_bar, |el, panel| el.child(panel))
             .when_some(bar, |el, bar| el.child(bar))
             .when_some(find_bar, |el, find_bar| el.child(find_bar))
             .when_some(self.notice.clone(), |el, message| {
@@ -2127,6 +2437,15 @@ mod tests {
         let mut state = super::SessionState::default();
         state.openers.insert("t1".into(), "p1".into());
         state.openers.insert("t2".into(), "p2".into());
+        state.closed.push(super::ClosedBrowser {
+            url: "https://www.figma.com/board/123/Design".into(),
+            title: "Design".into(),
+            profile: "person".into(),
+            markdown_path: None,
+            space: Some("s1".into()),
+            tab_name: None,
+            closed_at_ms: 42,
+        });
         state.save_to(&path).unwrap();
 
         let mut loaded = super::SessionState::load_from(&path);
@@ -2134,6 +2453,8 @@ mod tests {
         loaded.prune(|pane| pane == "p1");
         assert_eq!(loaded.openers.len(), 1);
         assert_eq!(loaded.openers.get("t1").map(String::as_str), Some("p1"));
+        assert_eq!(loaded.closed.len(), 1);
+        assert_eq!(loaded.closed[0].url, "https://www.figma.com/board/123/Design");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2401,6 +2722,59 @@ mod tests {
         browser.read_with(cx, |browser, _| {
             assert!(browser.notice.is_none());
             assert!(browser._notice_dismiss.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn address_bar_suggestions_filter_history_and_do_not_open_on_page_load(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_base::init);
+        let (browser, cx) = cx.add_window_view(|window, cx| {
+            super::Browser::new(
+                "browser-hist-suggest",
+                &serde_json::json!({"url": "https://example.com"}),
+                window,
+                cx,
+            )
+        });
+        browser.update_in(cx, |browser, window, cx| {
+            browser.event(
+                super::Event::Loaded("https://www.figma.com/board/11NHk/Orchestration-FigJam".into()),
+                window,
+                cx,
+            );
+            browser.event(super::Event::Title("Orchestration FigJam".into()), window, cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert!(!browser.suggestions_open);
+        });
+        browser.update_in(cx, |browser, window, cx| {
+            browser.focus_url(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f i g m a space o r c h");
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert!(browser.suggestions_open);
+            assert_eq!(browser.suggestion_index, None);
+            assert!(
+                browser
+                    .suggestions
+                    .iter()
+                    .any(|s| s.url == "https://www.figma.com/board/11NHk/Orchestration-FigJam")
+            );
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.suggestion_index, Some(0));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, _| {
+            assert!(!browser.suggestions_open);
+            assert_eq!(browser.suggestion_index, None);
         });
     }
 }

@@ -486,6 +486,8 @@ HTTP/HTTPS, localhost addresses and search queries work; website JavaScript has
 no access to the privileged Herdr mod runtime. Cmd+L selects the address bar;
 Cmd+Shift+[ / ] switch Herdr tabs even while the native page holds focus.
 Cmd+T opens a terminal tab even while a webpage has focus.
+Cmd+Shift+T (`browser.reopen`) reopens the most recently closed browser tab or pane (persisted in `browser-state.json`).
+Cmd+Y (`browser.history`) opens a searchable overlay of recently closed browser tabs and Chromium browsing history; typing in the address bar (or pressing Down) shows ranked suggestions from favorites, recently closed tabs, and history.
 Cmd+Option+B opens a browser tab; Cmd+B toggles the sidebar.
 The ☆ beside the address bar saves the page to the favorites bar under it
 (every browser pane, `favorites.json` in the app home); ★ removes it.

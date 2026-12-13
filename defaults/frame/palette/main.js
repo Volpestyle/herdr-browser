@@ -19,7 +19,7 @@ const SHOWN = 10;
 const ROW_H = 32;
 const HEAD_H = 26;
 const LIST_H = SHOWN * ROW_H;
-const GROUPS = ["Recent", "Tab", "Pane", "Space", "Layout", "Terminal", "Agent", "Window", "Mod", "App"];
+const GROUPS = ["Recent", "Tab", "Pane", "Space", "Browser", "Layout", "Terminal", "Agent", "Window", "Mod", "App"];
 
 // The palette's names for commands: [command, args, group, title, keywords].
 const NAMED = [
@@ -41,6 +41,10 @@ const NAMED = [
   ["space.close", {}, "Space", "Close space", "workspace kill"],
   ["space.next", {}, "Space", "Next space", "workspace"],
   ["space.prev", {}, "Space", "Previous space", "workspace"],
+  ["browser.open", {}, "Browser", "New browser tab", "web chrome url"],
+  ["browser.split", { direction: "right" }, "Browser", "Browser beside", "web split chrome"],
+  ["browser.reopen", {}, "Browser", "Reopen closed browser tab", "undo restore closed tab history"],
+  ["browser.history", {}, "Browser", "Browser history…", "recent visited closed tabs search url"],
   ["layout.switch", {}, "Layout", "Next layout", "look switch"],
   ["layout.reset", {}, "Layout", "Reset layout", "new version default restore herdr's"],
   ["layout.clone", {}, "Layout", "Duplicate layout", "clone copy customize"],

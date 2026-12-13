@@ -146,6 +146,13 @@ def main():
             return bounds and right.get('shown') and left[0] + left[2] <= bounds[0] + 1
         until(split_bounds, 'two native browsers within split bounds')
         command('pane.close', pane=split['pane'])
+        hist = command('browser.history', profile='agent', query='one.html')
+        assert any('one.html' in c.get('url', '') for c in hist.get('closed', [])), hist
+        assert any('one.html' in e.get('url', '') for e in hist.get('entries', [])), hist
+        reopened = command('browser.reopen')
+        until(lambda: command('browser.inspect', pane=reopened['pane']).get('title') == 'one.html / JavaScript ready', 'reopened closed browser tab')
+        command('tab.close', id=reopened['tab'])
+        command('tab.select', id=browser['tab'])
         command('app.settings')
         until(lambda: not inspected().get('native', {}).get('shown'), 'native view behind app dialog')
         command('overlay.close')

@@ -405,6 +405,7 @@ struct Copy {
     id: u64,
     root: Option<Entity<ShellRoot>>,
     browser: Option<Entity<crate::browser::Browser>>,
+    history: Option<Entity<crate::browser::HistoryView>>,
     _sub: Option<Subscription>,
     _watch: Option<Watcher>,
     error: Option<String>,
@@ -515,6 +516,8 @@ pub struct AppWindow {
     copies: HashMap<String, Copy>,
     /// Last browser opened by each terminal caller; never infer from UI focus.
     browser_openers: HashMap<String, String>,
+    /// Recently closed browser tabs/panes (newest last), persisted in browser-state.json.
+    closed_browsers: Vec<crate::browser::ClosedBrowser>,
     overlays: Vec<Overlay>,
     toast_scroll: ScrollHandle,
     folders: BTreeMap<String, Found>,
@@ -653,7 +656,8 @@ impl AppWindow {
             model: Model::default(),
             terms: HashMap::new(),
             copies: HashMap::new(),
-            browser_openers: crate::browser::SessionState::load_from(&crate::browser::SessionState::path()).openers,
+            browser_openers: HashMap::new(),
+            closed_browsers: Vec::new(),
             overlays: Vec::new(),
             toast_scroll: ScrollHandle::new(),
             folders: mods::scan(&BTreeMap::new()),
@@ -726,6 +730,10 @@ impl AppWindow {
             place_write: None,
             _visibility: None,
         };
+        let browser_state = crate::browser::SessionState::load_from(&crate::browser::SessionState::path());
+        w.browser_openers = browser_state.openers;
+        w.closed_browsers = browser_state.closed;
+        cx.set_global(crate::browser::ClosedBrowsers(w.closed_browsers.clone()));
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
             if let Some(t) = crate::place::changed(window, cx) {
@@ -2139,7 +2147,7 @@ impl AppWindow {
     }
 
     fn load(&self, inst: Instance, slot: &str, window: &mut Window, cx: &mut Context<Self>) -> Copy {
-        let mut copy = Copy { inst, id: 0, root: None, browser: None, _sub: None, _watch: None, error: None };
+        let mut copy = Copy { inst, id: 0, root: None, browser: None, history: None, _sub: None, _watch: None, error: None };
         if copy.inst.name == crate::browser::MOD {
             let browser = cx.new(|cx| crate::browser::Browser::new(slot, &copy.inst.props, window, cx));
             let pane_id = slot.to_owned();
@@ -2150,6 +2158,10 @@ impl AppWindow {
                 }
             }));
             copy.browser = Some(browser);
+            return copy;
+        }
+        if copy.inst.name == crate::browser::HISTORY_MOD {
+            copy.history = Some(cx.new(|cx| crate::browser::HistoryView::new(&copy.inst.props, window, cx)));
             return copy;
         }
         let (Some(runtime), Some(folder)) = (&self.runtime, self.view_mod(&copy.inst.name)) else {
@@ -2450,8 +2462,61 @@ impl AppWindow {
         }
     }
 
+    fn sync_closed_browsers(&self, cx: &mut Context<Self>) {
+        cx.set_global(crate::browser::ClosedBrowsers(self.closed_browsers.clone()));
+    }
+
+    fn closed_browser_entry(&self, pane_id: &str, cx: &App) -> Option<crate::browser::ClosedBrowser> {
+        let tab = self.model.tab_of(pane_id)?;
+        let space = self.model.space_of(pane_id).map(|s| s.id.clone());
+        let tab_name = (!tab.name.trim().is_empty()).then(|| tab.name.clone());
+        if let Some(browser) = self.copies.get(pane_id).and_then(|c| c.browser.as_ref()) {
+            return Some(browser.read(cx).closed_snapshot(space, tab_name));
+        }
+        let Some(Content::Mod { name, props }) = tab.root.find(pane_id).and_then(Node::content) else {
+            return None;
+        };
+        if name != crate::browser::MOD {
+            return None;
+        }
+        let url = props.get("url").and_then(Value::as_str).unwrap_or("").to_owned();
+        let title = props.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+        let profile = props.get("profile").and_then(Value::as_str).unwrap_or("person").to_owned();
+        let markdown_path = props.get("markdown_path").and_then(Value::as_str).map(str::to_owned);
+        Some(crate::browser::ClosedBrowser {
+            url,
+            title,
+            profile,
+            markdown_path,
+            space,
+            tab_name,
+            closed_at_ms: crate::browser::history::now_ms(),
+        })
+    }
+
+    fn record_closed_browser_panes(&mut self, panes: &[String], cx: &mut Context<Self>) {
+        let mut recorded = false;
+        for pane in panes {
+            if let Some(entry) = self.closed_browser_entry(pane, cx) {
+                let before = self.closed_browsers.len();
+                let prev_last = self.closed_browsers.last().cloned();
+                crate::browser::history::record_closed(&mut self.closed_browsers, entry);
+                if self.closed_browsers.len() != before || self.closed_browsers.last() != prev_last.as_ref() {
+                    recorded = true;
+                }
+            }
+        }
+        if recorded {
+            self.sync_closed_browsers(cx);
+            self.save_browser_state();
+        }
+    }
+
     fn save_browser_state(&mut self) {
-        let mut state = crate::browser::SessionState { openers: self.browser_openers.clone() };
+        let mut state = crate::browser::SessionState {
+            openers: self.browser_openers.clone(),
+            closed: self.closed_browsers.clone(),
+        };
         if self.documents.get("").is_some_and(|s| s.document.is_some()) {
             state.prune(|pane| self.model.tab_of(pane).is_some());
             self.browser_openers = state.openers.clone();
@@ -3683,6 +3748,108 @@ impl AppWindow {
                 };
                 self.answer(result);
             }
+            "browser.reopen" => {
+                let place = Self::arg(a, "place");
+                if !person && matches!(place, Some("right" | "down")) && Self::arg(a, "pane").is_none() {
+                    return self.fail("Pass the pane to split explicitly; focused panes are never implicit agent targets");
+                }
+                let index = a.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                let entry = match index {
+                    Some(i) if i < self.closed_browsers.len() => Some(self.closed_browsers.remove(i)),
+                    Some(_) => return self.fail("No closed browser tab at that index"),
+                    None => self.closed_browsers.pop(),
+                };
+                let Some(entry) = entry else {
+                    return self.fail("No recently closed browser tabs");
+                };
+                self.sync_closed_browsers(cx);
+                self.save_browser_state();
+                let target_space = Self::owned(a, "space")
+                    .or_else(|| entry.space.filter(|id| self.model.space(id).is_some()));
+                let (props, tab_name) = if let Some(path) = entry.markdown_path.as_deref() {
+                    match crate::browser::markdown::open(path) {
+                        Ok(preview) => (
+                            json!({"url": preview.url, "markdown_path": preview.path, "profile": entry.profile}),
+                            entry.tab_name.unwrap_or(preview.title),
+                        ),
+                        Err(_) => (
+                            json!({"url": entry.url, "title": entry.title, "profile": entry.profile}),
+                            entry.tab_name.unwrap_or_default(),
+                        ),
+                    }
+                } else {
+                    (
+                        json!({"url": entry.url, "title": entry.title, "profile": entry.profile}),
+                        entry.tab_name.unwrap_or_default(),
+                    )
+                };
+                let result = match place {
+                    Some("right") => self.split_mod(Self::owned(a, "pane"), Axis::Row, crate::browser::MOD.into(), props),
+                    Some("down") => self.split_mod(Self::owned(a, "pane"), Axis::Column, crate::browser::MOD.into(), props),
+                    Some("tab") | None => self.new_mod_tab(target_space, &tab_name, crate::browser::MOD.into(), props, true),
+                    _ => Err("place must be tab, right, or down".into()),
+                };
+                self.answer(result);
+            }
+            "browser.history" => {
+                let profile = Self::arg(a, "profile").unwrap_or("person");
+                if !matches!(profile, "person" | "agent") {
+                    return self.fail("profile must be person or agent");
+                }
+                if person {
+                    let query = Self::arg(a, "query");
+                    let open = self.overlays.iter().any(|o| o.id == "history");
+                    if open {
+                        self.close_overlay("history", window, cx);
+                        if query.is_none() {
+                            return;
+                        }
+                    }
+                    let mut props = json!({ "profile": profile });
+                    if let Some(q) = query {
+                        props["query"] = json!(q);
+                    }
+                    let spec = json!({
+                        "mod": crate::browser::HISTORY_MOD,
+                        "kind": "popup",
+                        "at": "top",
+                        "offset": 60,
+                        "width": 680,
+                        "height": 0.85,
+                        "props": props,
+                    });
+                    self.open_overlay("history".into(), spec, window, cx);
+                    return;
+                }
+                if profile != "agent" && a["confirmed"] != true {
+                    return self.fail("Reading person-profile browser history requires owner authorization and confirmed: true");
+                }
+                let query = Self::arg(a, "query").unwrap_or("");
+                let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 500) as usize;
+                if !cx.has_global::<crate::browser::BrowserHistory>() {
+                    cx.set_global(crate::browser::BrowserHistory::default());
+                }
+                let entries = cx.update_global::<crate::browser::BrowserHistory, _>(|h, _| {
+                    crate::browser::history::filter_history(h.entries(profile, true), query, limit)
+                });
+                let closed: Vec<_> = crate::browser::history::filter_closed(&self.closed_browsers, query, limit)
+                    .into_iter()
+                    .filter(|(_, item)| item.profile == profile)
+                    .map(|(index, item)| json!({
+                        "index": index,
+                        "url": item.url,
+                        "title": item.display_title(),
+                        "profile": item.profile,
+                        "markdown_path": item.markdown_path,
+                        "closed_at_ms": item.closed_at_ms,
+                    }))
+                    .collect();
+                self.answer(Ok(json!({
+                    "profile": profile,
+                    "closed": closed,
+                    "entries": entries,
+                })));
+            }
             "browser.navigate" | "browser.back" | "browser.forward" | "browser.reload" | "browser.focus_url" | "browser.find" | "browser.inspect" | "browser.devtools" | "browser.cdp" | "browser.frames" | "browser.snapshot" | "browser.read" | "browser.eval" | "browser.tools" | "browser.tool" | "browser.download" | "browser.upload" | "browser.click" | "browser.type" | "browser.signin" | "browser.press" | "browser.scroll" | "browser.wait" | "browser.screenshot" | "browser.record" => {
                 let pane = Self::owned(a, "pane").or_else(|| person.then(|| self.model.focused_pane()).flatten());
                 let view = pane.as_ref().and_then(|p| self.copies.get(p)).and_then(|c| c.browser.clone());
@@ -3712,6 +3879,8 @@ impl AppWindow {
                     self.confirm("Close space?", &detail, "space.close", json!({ "id": id, "confirmed": true }), window, cx);
                     return;
                 }
+                let panes: Vec<String> = p.tabs.iter().flat_map(|c| c.root.panes()).map(|n| n.id.clone()).collect();
+                self.record_closed_browser_panes(&panes, cx);
                 let addrs = self.model.remove_space(&id);
                 self.close_terminals(addrs, cx);
             }
@@ -3764,6 +3933,10 @@ impl AppWindow {
                     let mut args = json!({ "id": p.id });
                     args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
                     return self.dispatch("space.close", &args, person, window, cx);
+                }
+                if let Some(tab) = self.model.tab(&id) {
+                    let panes: Vec<String> = tab.root.panes().into_iter().map(|n| n.id.clone()).collect();
+                    self.record_closed_browser_panes(&panes, cx);
                 }
                 let (addrs, _) = self.model.remove_tab(&id);
                 self.close_terminals(addrs, cx);
@@ -3867,6 +4040,7 @@ impl AppWindow {
                     let id = c.id.clone();
                     return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
                 }
+                self.record_closed_browser_panes(&[pane.clone()], cx);
                 let addr = self.model.address_of(&pane);
                 self.model.remove_pane(&pane);
                 self.close_terminals(addr.into_iter().collect(), cx);
@@ -4781,6 +4955,11 @@ impl AppWindow {
         // The frame takes the keyboard first, so a mod that focuses itself while loading wins.
         let focus = cx.focus_handle();
         if kind.modal_keys() {
+            for copy in self.copies.values() {
+                if let Some(browser) = &copy.browser {
+                    browser.read(cx).set_allowed(false);
+                }
+            }
             focus.focus(window, cx);
         }
         if layout.is_none() {
@@ -5002,7 +5181,7 @@ impl AppWindow {
                     {
                         cmd["args"]["space"] = space.into();
                     }
-                    if !matches!(name.as_str(), "browser.open" | "browser.split" | "browser.markdown") && cmd["args"].get("pane").is_none() {
+                    if !matches!(name.as_str(), "browser.open" | "browser.split" | "browser.markdown" | "browser.reopen" | "browser.history") && cmd["args"].get("pane").is_none() {
                         let pane = caller.as_ref().and_then(|c| self.browser_openers.get(c));
                         let Some(pane) = pane else {
                             let _ = reply.send(json!({"error":"Pass pane explicitly or open a browser from this terminal first; focused panes are never implicit targets"}));
@@ -5772,6 +5951,7 @@ impl AppWindow {
         let in_pane = self.model.tab_of(slot).is_some();
         match self.copies.get(slot) {
             Some(Copy { browser: Some(browser), .. }) => div().size_full().key_context("Browser").child(browser.clone()).into_any_element(),
+            Some(Copy { history: Some(history), .. }) => div().size_full().child(history.clone()).into_any_element(),
             Some(Copy { root: Some(root), inst, .. }) => div()
                 .size_full()
                 .key_context(key_context("Mod", "mod", &inst.name))

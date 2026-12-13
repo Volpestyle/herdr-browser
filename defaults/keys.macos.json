@@ -45,6 +45,8 @@
     "cmd-alt-b": "browser.open",
     "cmd-ctrl-b": "browser.split:right",
     "cmd-shift-b": "browser.split:right",
+    "cmd-shift-t": "browser.reopen",
+    "cmd-y": "browser.history",
     "cmd-=": "app.zoom_in",
     "cmd-+": "app.zoom_in",
     "cmd--": "app.zoom_out",

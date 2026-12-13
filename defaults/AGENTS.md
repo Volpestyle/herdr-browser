@@ -1543,6 +1543,10 @@ splits one beside the focused pane, or `pane`; Cmd+Shift+B or Cmd+Ctrl+B and the
 From a script or agent (`herdr-browser do`), `browser.open` and `browser.markdown` default to `focus: false` — adding the tab unselected at the end of the caller terminal's own space (or the active space if the caller has no pane) without switching tabs or inserting beside the person's active tab. Pass `focus: true` only when you intentionally want to bring a tab straight to the front.
 `browser.markdown {path, space?, name?, place?: "tab" | "right" | "down", pane?, profile?: "person" | "agent", focus?: boolean}`
 opens a local Markdown file or folder on a token-gated loopback preview server with live reload, TOC, syntax highlighting, GitHub alerts, and interactive Mermaid diagrams (Cmd-click on a `.md` link in a terminal opens a tab; Shift+Cmd-click splits it beside that pane).
+`browser.reopen {index?, space?, place?: "tab" | "right" | "down", pane?}`
+reopens the most recently closed native browser tab or pane (Cmd+Shift+T; closed browser tabs are persisted in `browser-state.json`).
+`browser.history {query?, profile?: "person" | "agent", limit?, confirmed?}`
+toggles the searchable browser history and recently closed tabs overlay (Cmd+Y) backed by Chromium's `History` database; from scripts/CLI it returns matching JSON (person profile requires `confirmed: true`). Typing in the address bar (or pressing Down) shows ranked suggestions from favorites, recently closed tabs, and browsing history.
 The + menu's Browser item uses it. It runs on this Mac even in a remote space.
 `browser.navigate {url, pane?}`, `browser.back {pane?}`, `browser.forward {pane?}`,
 `browser.reload {pane?}`, `browser.focus_url {pane?}`, `browser.find {query?, pane?}`, `browser.devtools {pane?}`
