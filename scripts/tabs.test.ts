@@ -206,6 +206,24 @@ test("a browser tab renders multicolor images, brand-tinted svgs, and globe fall
   expect(svgs.some(s => s.path === "mods/native-browser/browser.svg")).toBe(true);
 });
 
+test("a browser tab with an active handoff shows the blocked attention dot", () => {
+  const view = new (new Function(...Object.keys(values), source.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "return class Tabs"))(
+    ...Object.entries(values).map(([k, v]) =>
+      k === "theme" ? () => ({ blocked: "#e06c75", done: "#98c379" })
+      : k === "panes" ? () => [
+        { pane: "p1", tab: "t1", mod: "native-browser", handoff: { message: "Sign in", requested_at: "2026-12-15T22:00:00Z" } },
+      ]
+      : v,
+    ),
+  ))();
+  view.init();
+  const root = view.render() as Element;
+  const tab1 = root.findById("tab-t1")!;
+  const tab2 = root.findById("tab-t2")!;
+  expect(tab1.nodes.some(n => n?.calls?.bg?.[0] === "#e06c75")).toBe(true);
+  expect(tab2.nodes.some(n => n?.calls?.bg?.[0] === "#e06c75")).toBe(false);
+});
+
 test("dropping a dragged pane onto another tab or + runs pane.move and clears pane.drag", () => {
   const ran: [string, unknown][] = [];
   let drag: unknown = { pane: "p1", tab: "t1", space: "s1", machine: null };

@@ -119,7 +119,9 @@ export default class Tabs extends View {
     // Read panes once per render: every host read copies the full pane list into JS.
     const allPanes = panes();
     const leadByTab = new Map();
+    const handoffTabs = new Set();
     for (const p of allPanes) {
+      if (p?.mod === "native-browser" && p.handoff?.message) handoffTabs.add(p.tab);
       const current = leadByTab.get(p.tab);
       if (!current || (!current.program?.agent && p.program?.agent)) leadByTab.set(p.tab, p);
     }
@@ -133,6 +135,7 @@ export default class Tabs extends View {
     const item = (c, i) => {
       const lead = leadByTab.get(c.id);
       const program = lead?.program, browser = lead?.mod === "native-browser";
+      const tabStatus = handoffTabs.has(c.id) ? "blocked" : c.status;
       const name = label(c, lead);
       const pin = pinnedSet.has(c.id);
       const paneTarget = canDropPane && paneDrag.tab !== c.id;
@@ -159,8 +162,8 @@ export default class Tabs extends View {
         .when(pin, el => el.tooltip(name))
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
         .child(div().max_w(pin ? 110 : 170).truncate().child(c.zoomed ? `${name} Z` : name))
-        .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(tabStatus === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .when(tabStatus === "blocked" || tabStatus === "done", el => el.child(div().size(6).rounded(3).bg(t[tabStatus])))
         .when(pin, el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim)))
         .when(c.active && !pin, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
     };

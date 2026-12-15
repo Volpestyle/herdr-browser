@@ -172,6 +172,22 @@ def main():
         command('browser.find', pane=pane, query='Chromium')
         found = until(lambda: (x if (x := inspected()).get('find_open') and (x.get('find_matches') or [0, 0])[1] >= 1 else None), 'find in page match result')
         assert found['find_query'] == 'Chromium' and found['find_matches'][1] == 1, found
+        # Pin a browser handoff banner: inspect + ls expose it, CEF bounds shift below it,
+        # navigation preserves it, and clear: true removes it.
+        before_handoff = inspected()['native']['bounds']
+        pinned = command('browser.handoff', caller=shell['terminal'], pane=pane, message='Sign in to Stripe and finish 2FA')
+        assert pinned.get('handoff', {}).get('message') == 'Sign in to Stripe and finish 2FA', pinned
+        after_handoff = until(lambda: (x if (x := inspected()).get('handoff', {}).get('message') == 'Sign in to Stripe and finish 2FA' and x.get('native', {}).get('bounds', [0, 0, 0, 0])[3] < before_handoff[3] else None), 'handoff banner shrinks page bounds')
+        ls_handoff = listing()
+        handoff_browser = next(b for s in ls_handoff['spaces'] for t in s['tabs'] for b in t.get('browsers', []) if b['pane'] == pane)
+        assert handoff_browser.get('handoff', {}).get('message') == 'Sign in to Stripe and finish 2FA', handoff_browser
+        command('browser.navigate', pane=pane, url=url + '/two.html')
+        until(lambda: inspected().get('title') == 'two.html / JavaScript ready' and inspected().get('handoff', {}).get('message') == 'Sign in to Stripe and finish 2FA', 'handoff survives navigation')
+        cleared = command('browser.handoff', pane=pane, clear=True)
+        assert cleared.get('handoff') is None, cleared
+        until(lambda: inspected().get('handoff') is None and inspected().get('native', {}).get('bounds', [0, 0, 0, 0])[3] >= before_handoff[3], 'clearing handoff restores page bounds')
+        command('browser.navigate', pane=pane, url=url + '/one.html')
+        until(lambda: inspected().get('title') == 'one.html / JavaScript ready', 'back to one.html after handoff')
         dest = command('space.new', name='Move target', folder=str(work), tab='Dest')
         moved_tab = command('tab.new', name='Movable', space=shell['space'])
         command('tab.move', id=moved_tab['tab'], space=dest['space'], index=1)

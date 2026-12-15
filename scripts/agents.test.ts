@@ -412,3 +412,87 @@ test("a title's leading emoji stays, a status glyph before it goes", () => {
   expect(row("🔴")).toBe("🔴");
   expect(row("🔴 claude")).toBe("🔴 claude");
 });
+
+for (const sort of ["priority", "grouped"]) test(`${sort}: browser handoffs surface in Needs you and focus their browser pane without entering agentOrder`, () => {
+  const browserPane = {
+    pane: "p-stripe",
+    terminal: null,
+    mod: "native-browser",
+    space: "s1",
+    space_name: "billing",
+    tab: "tb-browser",
+    title: "Stripe",
+    url: "https://dashboard.stripe.com/login",
+    handoff: {
+      message: "Sign in to Stripe and finish 2FA",
+      requested_at: "2026-12-15T22:00:00Z",
+      caller: "t1",
+      caller_label: "Claude · billing",
+    },
+    focused: false,
+  };
+  const workingAgent = {
+    address: "t1",
+    pane: "p-t1",
+    tab: "tb-1",
+    space: "s1",
+    space_name: "billing",
+    program: { name: "Claude", key: "claude", agent: true },
+    title: "billing",
+    status: "working",
+    seq: 1,
+  };
+  const orders: string[][] = [];
+  let reads = 0;
+  const { agents, writes } = harness([], {
+    agents: () => [workingAgent],
+    terminals: () => [{ address: "t1", parent: null, state: "live", status: "working", labels: {} }],
+    panes: () => {
+      reads++;
+      return [
+        { tab: "tb-1", terminal: "t1", program: workingAgent.program, title: "billing" },
+        browserPane,
+      ];
+    },
+    focused: () => null,
+    spaces: () => [{ id: "s1", name: "billing", tabs: [{ id: "tb-1", name: "billing", named: true }, { id: "tb-browser", name: "Stripe", named: true }] }],
+    layout: () => ({ id: "sidebar", size: { px: 268 } }),
+    shared: () => sort,
+    theme: () => ({ blocked: "#e06c75" }),
+    setAgentOrder: (order: string[]) => orders.push(order),
+    div: element, v_flex: element, h_flex: element, svg: element, image: element,
+  });
+  const ids: string[] = [];
+  const clicks = new Map<string, () => void>();
+  const texts = new Map<string, string>();
+  const walk = (node: any) => {
+    if (node?.id) {
+      ids.push(node.id);
+      texts.set(node.id, textOf(node));
+      if (node.click) clicks.set(node.id, node.click);
+    }
+    (node?.children ?? []).forEach(walk);
+  };
+  walk(agents.render({}).node);
+  expect(reads).toBe(1);
+  expect(orders[0]).toEqual(["t1"]);
+  expect(ids).toContain("bh-p-stripe");
+  expect(texts.get("bh-p-stripe")).toContain("Stripe");
+  expect(texts.get("bh-p-stripe")).toContain("Sign in to Stripe and finish 2FA");
+  if (sort === "priority") {
+    expect(ids).toContain("sec-4");
+    expect(ids.indexOf("sec-4")).toBeLessThan(ids.indexOf("bh-p-stripe"));
+    expect(ids.indexOf("bh-p-stripe")).toBeLessThan(ids.indexOf("sec-2"));
+  } else {
+    expect(ids.indexOf("sp-s1")).toBeLessThan(ids.indexOf("bh-p-stripe"));
+    expect(ids.indexOf("bh-p-stripe")).toBeLessThan(ids.indexOf("ag-t1"));
+  }
+  clicks.get("bh-p-stripe")!();
+  expect(writes).toContainEqual(["pane.focus", { pane: "p-stripe" }]);
+
+  // Keyboard navigation activates the handoff row too.
+  writes.length = 0;
+  agents.cursor = "bh:p-stripe";
+  agents.handleKey({ key: "enter" }, { stop_propagation() {}, notify() {} });
+  expect(writes).toEqual([["pane.focus", { pane: "p-stripe" }], ["focus.cycle", { direction: "pane" }]]);
+});

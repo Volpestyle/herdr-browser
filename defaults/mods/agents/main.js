@@ -142,6 +142,24 @@ function icon(p, size, color) {
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
 
+function browserIcon(p, size, fallback) {
+  const path = p?.icon || "mods/native-browser/browser.svg";
+  if (p?.icon_tint === false) return image(path).w(size).h(size).flex_none();
+  return svg(path).size(size).flex_none().text_color(p?.icon_color || fallback);
+}
+
+function browserSite(p) {
+  const name = (p?.title ?? "").trim();
+  if (name && name !== "native-browser" && name !== "Browser") return name;
+  if (p?.url) {
+    try {
+      const u = new URL(p.url);
+      if (u.host) return u.host.replace(/^www\./, "");
+    } catch {}
+  }
+  return "Browser";
+}
+
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.sortMenu) return;
@@ -179,9 +197,11 @@ export default class Agents extends View {
   }
 
   initialCursor() {
-    const shown = typeof focused === "function" ? focused()?.agent : null;
+    const cur = typeof focused === "function" ? focused() : null;
+    if (cur?.pane && this.nav.some((n) => n.key === `bh:${cur.pane}`)) return `bh:${cur.pane}`;
+    const shown = cur?.agent;
     if (shown && this.nav.some((n) => n.key === `ag:${shown}`)) return `ag:${shown}`;
-    return this.nav.find((n) => n.kind === "agent")?.key ?? this.nav[0]?.key ?? null;
+    return this.nav.find((n) => n.kind === "agent" || n.kind === "handoff")?.key ?? this.nav[0]?.key ?? null;
   }
 
   selectCursor(key, cx) {
@@ -210,6 +230,9 @@ export default class Agents extends View {
     const activate = () => {
       if (item.kind === "agent") {
         run("pane.focus", { pane: item.agent.pane });
+        run("focus.cycle", { direction: "pane" });
+      } else if (item.kind === "handoff") {
+        run("pane.focus", { pane: item.pane });
         run("focus.cycle", { direction: "pane" });
       } else if (item.kind === "sub") {
         if (this.listed?.has(item.sub.address)) {
@@ -258,6 +281,10 @@ export default class Agents extends View {
           this.folded.add(item.agent.address);
           cx.notify();
         } else if (item.groupId && this.nav.some((n) => n.key === `grp:${item.groupId}`)) {
+          this.selectCursor(`grp:${item.groupId}`, cx);
+        }
+      } else if (item.kind === "handoff") {
+        if (item.groupId && this.nav.some((n) => n.key === `grp:${item.groupId}`)) {
           this.selectCursor(`grp:${item.groupId}`, cx);
         }
       } else if (item.kind === "group" && !this.folded.has(item.groupId)) {
@@ -483,13 +510,75 @@ export default class Agents extends View {
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
     // Read the pane and space snapshots once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
+    const allPanes = panes();
+    const leads = leadPanes(allPanes);
+    const browserHandoffs = allPanes
+      .filter((p) => p?.mod === "native-browser" && p.handoff?.message)
+      .sort((x, y) => {
+        const tx = Date.parse(x.handoff.requested_at ?? "") || 0;
+        const ty = Date.parse(y.handoff.requested_at ?? "") || 0;
+        return ty - tx || String(x.pane).localeCompare(String(y.pane));
+      });
     const spaceList = spaces();
     const spaceById = new Map(spaceList.filter(s => s?.id).map(s => [s.id, s]));
     const spColors = resolveSpaceColors(spaceList);
     const spaceNameOf = (a) => {
       const sp = spaceById.get(a.space);
       return (sp ? spaceLabel(sp) : "") || a.space_name || "";
+    };
+    const handoffRow = (b) => {
+      const sp = spaceById.get(b.space);
+      const spName = (sp ? spaceLabel(sp) : "") || b.space_name || "";
+      const spFill = spaceFill(sp, t, spColors);
+      const site = browserSite(b);
+      const msg = b.handoff.message;
+      const at = Date.parse(b.handoff.requested_at ?? "");
+      const when = Number.isFinite(at) ? at : 0;
+      const tip = [spName, b.handoff.caller_label || b.handoff.caller, site, msg].filter(Boolean).join(" · ");
+      if (collapsed) {
+        return h_flex()
+          .id(`bh-${b.pane}`)
+          .h(26)
+          .mx(6)
+          .px(2)
+          .rounded(6)
+          .flex_none()
+          .items_center()
+          .gap(4)
+          .tooltip(tip)
+          .when(b.focused, (el) => el.bg(t.selected))
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => run("pane.focus", { pane: b.pane }))
+          .when(Boolean(spFill), (el) => el.child(div().size(5).flex_none().rounded_full().bg(spFill)))
+          .child(h_flex().flex_1().min_w(0).justify_end().child(browserIcon(b, 13, t.muted)))
+          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, { status: "blocked" }, true)));
+      }
+      const dot = byPriority ? spaceMark(sp, spFill, true) : null;
+      const cur = this.hasFocus() && this.cursor === `bh:${b.pane}`;
+      return h_flex()
+        .id(`bh-${b.pane}`)
+        .relative()
+        .px(8)
+        .h(30)
+        .flex_none()
+        .rounded(8)
+        .items_center()
+        .gap(9)
+        .tooltip(tip)
+        .border_1()
+        .border_color(cur ? t.accent : b.focused ? t.input : "#00000000")
+        .when(cur, (el) => el.bg(alpha(t.accent, "1f")))
+        .when(!cur && b.focused, (el) => el.bg(t.selected).child(div().absolute().left(2).w(2).h(14).rounded_full().bg(spFill ?? t.blocked)))
+        .when(!cur && !b.focused, (el) => el.hover((s) => s.bg(t.hover)))
+        .cursor_pointer()
+        .on_click(() => run("pane.focus", { pane: b.pane }))
+        .child(browserIcon(b, 15, t.foreground))
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+          .when(Boolean(dot), (el) => el.child(dot))
+          .child(div().min_w(0).max_w(110).truncate().text_color(t.foreground).child(site))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`\u00b7 ${msg}`)))
+        .when(Boolean(when), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(Math.max(0, now - when)))))
+        .child(this.status(t, { status: "blocked" }, byPriority));
     };
     const tabs = new Map(spaceList.flatMap(s => s.tabs ?? []).map(tab => [tab.id, tab]));
     const labels = new Map(list.map(a => {
@@ -605,6 +694,31 @@ export default class Agents extends View {
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
       else groups.push({ id, label: byPriority ? SECTION[r] : spaceNameOf(a), status: byPriority ? SECTION_STATUS[r] : null, space: byPriority ? null : (spaceById.get(a.space) ?? null), members: [a] });
     }
+    if (browserHandoffs.length) {
+      if (byPriority) {
+        let needsYou = groups.find((g) => g.id === "sec-4");
+        if (!needsYou) {
+          needsYou = { id: "sec-4", label: SECTION[4], status: SECTION_STATUS[4], space: null, members: [] };
+          const insertAt = groups[0]?.id === "pinned" ? 1 : 0;
+          groups.splice(insertAt, 0, needsYou);
+        }
+        needsYou.members = [
+          ...browserHandoffs.map((b) => ({ _handoff: b, status: "blocked" })),
+          ...needsYou.members,
+        ];
+      } else {
+        for (const b of browserHandoffs) {
+          const id = `sp-${b.space ?? ""}`;
+          let group = groups.find((g) => g.id === id);
+          if (!group) {
+            const sp = spaceById.get(b.space) ?? null;
+            group = { id, label: (sp ? spaceLabel(sp) : "") || b.space_name || "Browser", status: null, space: sp, members: [] };
+            groups.unshift(group);
+          }
+          group.members.unshift({ _handoff: b, status: "blocked" });
+        }
+      }
+    }
 
     // A group's header; it folds the group. Folded, it says how many and the most urgent state.
     const header = (g) => {
@@ -643,6 +757,10 @@ export default class Agents extends View {
     const nav = [];
     const rows = [];
     if (collapsed) {
+      for (const b of browserHandoffs) {
+        nav.push({ key: `bh:${b.pane}`, kind: "handoff", pane: b.pane, groupId: null, rowIndex: rows.length });
+        rows.push(handoffRow(b));
+      }
       list.forEach((a, i) => {
         nav.push({ key: `ag:${a.address}`, kind: "agent", agent: a, subs: 0, groupId: null, rowIndex: rows.length });
         rows.push(...withKids(a, i));
@@ -653,6 +771,12 @@ export default class Agents extends View {
         rows.push(header(g));
         if (!this.folded.has(g.id)) {
           g.members.forEach((a, i) => {
+            if (a._handoff) {
+              const b = a._handoff;
+              nav.push({ key: `bh:${b.pane}`, kind: "handoff", pane: b.pane, groupId: g.id, rowIndex: rows.length });
+              rows.push(handoffRow(b));
+              return;
+            }
             const subs = this.tree(all, a.address);
             nav.push({ key: `ag:${a.address}`, kind: "agent", agent: a, subs: subs.length, groupId: g.id, rowIndex: rows.length });
             rows.push(row(a, i, subs));
@@ -704,7 +828,7 @@ export default class Agents extends View {
             ),
         ),
       )
-      .when(list.length === 0 && !collapsed, (el) =>
+      .when(list.length === 0 && browserHandoffs.length === 0 && !collapsed, (el) =>
         el.child(div().px(12).text_size(12).text_color(t.dim).child("No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.")),
       )
       .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").when(Boolean(this.scroll), (el) => el.track_scroll(this.scroll)).children(rows))

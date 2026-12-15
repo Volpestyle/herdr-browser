@@ -28,8 +28,8 @@ const fn cmd(name: &'static str, args: &'static [Arg], about: &'static str) -> C
 }
 
 pub const COMMANDS: &[Command] = &[
-    cmd("browser.open", &[opt("url"), opt("space"), opt("name"), opt("place"), opt("pane"), opt("profile"), opt("focus")], "Open a native browser tab, or split right/down. Browsing runs on this Mac. focus defaults to true for keys/clicks and false for scripts/agents (added last in the caller's space without switching tabs)."),
-    cmd("browser.split", &[opt("direction"), opt("url"), opt("pane"), opt("profile")], "Open a native browser beside the focused pane (or pane): direction right (default) or down."),
+    cmd("browser.open", &[opt("url"), opt("space"), opt("name"), opt("place"), opt("pane"), opt("profile"), opt("focus"), opt("handoff")], "Open a native browser tab, or split right/down. Browsing runs on this Mac. focus defaults to true for keys/clicks and false for scripts/agents (added last in the caller's space without switching tabs). Optional handoff pins a human-action banner on the new pane."),
+    cmd("browser.split", &[opt("direction"), opt("url"), opt("pane"), opt("profile"), opt("handoff")], "Open a native browser beside the focused pane (or pane): direction right (default) or down. Optional handoff pins a human-action banner on the new pane."),
     cmd("browser.markdown", &[req("path"), opt("space"), opt("name"), opt("place"), opt("pane"), opt("profile"), opt("focus")], "Open a local Markdown file or folder in a native browser pane with live reload, TOC, and Mermaid diagrams. focus defaults to true for keys/clicks and false for scripts/agents."),
     cmd("browser.reopen", &[opt("index"), opt("space"), opt("place"), opt("pane")], "Reopen the most recently closed native browser tab or pane (or a specific closed entry by index)."),
     cmd("browser.history", &[opt("query"), opt("profile"), opt("limit"), opt("confirmed")], "Toggle the searchable browser history and recently closed tabs overlay; from scripts/CLI returns matching JSON (person profile requires confirmed: true)."),
@@ -40,6 +40,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("browser.focus_url", &[opt("pane"), opt("confirmed")], "Focus and select a native browser's address bar."),
     cmd("browser.find", &[opt("query"), opt("pane"), opt("confirmed")], "Open the find-in-page bar in a native browser."),
     cmd("browser.inspect", &[opt("pane"), opt("confirmed")], "Inspect native browser loading state, URL, title and bounds."),
+    cmd("browser.handoff", &[opt("message"), opt("clear"), opt("focus"), opt("pane"), opt("confirmed")], "Pin or clear a human-handoff banner on a browser pane (message asks the person to act on this page; clear: true resolves it; optional focus: true brings the pane to the front). Active handoffs appear in Needs you and in herdr-browser ls."),
     cmd("browser.cdp", &[opt("pane")], "Return a token-gated loopback CDP endpoint for Playwright connectOverCDP; agent-profile pages only, no debugging port."),
     cmd("browser.frames", &[opt("pane"), opt("confirmed")], "List the page's frames (main frame plus same-origin and cross-origin iframes) with their frame id, parent, url, name, and cross_origin flag."),
     cmd("browser.snapshot", &[opt("pane"), opt("frame"), opt("scope"), opt("filter"), opt("confirmed")], "Read the accessibility tree with generation-bound refs and link/image URLs; optional frame targets a child iframe (id, name, or URL substring), scope is a CSS selector, filter: interactive keeps only controls."),

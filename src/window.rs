@@ -469,6 +469,13 @@ struct Drag {
     axis: Axis,
 }
 
+#[derive(Clone, Debug, Default)]
+struct BrowserCaller {
+    caller: Option<String>,
+    caller_terminal: Option<String>,
+    caller_label: Option<String>,
+}
+
 #[derive(Default)]
 struct Watched {
     settings: Option<SystemTime>,
@@ -516,6 +523,8 @@ pub struct AppWindow {
     copies: HashMap<String, Copy>,
     /// Last browser opened by each terminal caller; never infer from UI focus.
     browser_openers: HashMap<String, String>,
+    /// Transient caller identity for the control-socket browser command currently dispatching.
+    pending_browser_caller: Option<BrowserCaller>,
     /// Recently closed browser tabs/panes (newest last), persisted in browser-state.json.
     closed_browsers: Vec<crate::browser::ClosedBrowser>,
     overlays: Vec<Overlay>,
@@ -657,6 +666,7 @@ impl AppWindow {
             terms: HashMap::new(),
             copies: HashMap::new(),
             browser_openers: HashMap::new(),
+            pending_browser_caller: None,
             closed_browsers: Vec::new(),
             overlays: Vec::new(),
             toast_scroll: ScrollHandle::new(),
@@ -2151,10 +2161,62 @@ impl AppWindow {
         if copy.inst.name == crate::browser::MOD {
             let browser = cx.new(|cx| crate::browser::Browser::new(slot, &copy.inst.props, window, cx));
             let pane_id = slot.to_owned();
-            copy._sub = Some(cx.subscribe(&browser, move |this, _, ev: &crate::browser::BrowserEvent, cx| match ev {
+            copy._sub = Some(cx.subscribe_in(&browser, window, move |this, _, ev: &crate::browser::BrowserEvent, window, cx| match ev {
                 crate::browser::BrowserEvent::MetaChanged => {
                     this.sync_browser_props(&pane_id, cx);
                     this.publish(cx);
+                }
+                crate::browser::BrowserEvent::HandoffFocusCaller(terminal) => {
+                    if this.model.pane_of(terminal).is_some() {
+                        this.run_as("pane.focus", json!({ "terminal": terminal }), true, window, cx);
+                    } else if this.live.contains_key(terminal) {
+                        this.run_as("agent.focus", json!({ "terminal": terminal }), true, window, cx);
+                    } else if let Some(browser) = this.copies.get(&pane_id).and_then(|c| c.browser.clone()) {
+                        browser.update(cx, |b, cx| b.show_notice("Requesting agent pane is no longer open".into(), cx));
+                    }
+                }
+                crate::browser::BrowserEvent::HandoffDone {
+                    pane,
+                    profile,
+                    url,
+                    caller_terminal,
+                    caller_label,
+                    message,
+                    notify_caller,
+                } => {
+                    this.sync_browser_props(&pane_id, cx);
+                    this.publish(cx);
+                    if !*notify_caller {
+                        return;
+                    }
+                    let Some(addr) = caller_terminal.clone() else { return };
+                    let who = caller_label.clone().unwrap_or_else(|| addr.clone());
+                    // Never leak person-profile URLs or query parameters back to an agent terminal.
+                    let text = if profile == "agent" && crate::browser::is_web_url(url) {
+                        format!("Done with browser handoff on pane {pane} ({}). Ask: {message}", crate::browser::url_label(url))
+                    } else {
+                        format!("Done with browser handoff on pane {pane}. Ask: {message}")
+                    };
+                    let core = this.core.clone();
+                    let pane_slot = pane_id.clone();
+                    cx.spawn(async move |this, cx| {
+                        let sent = cx
+                            .background_executor()
+                            .spawn(async move {
+                                core.call("terminal.send", json!({ "terminal": addr, "text": text, "if": "idle" }))
+                            })
+                            .await;
+                        let notice = match sent {
+                            Ok(_) => format!("Sent handoff update to {who}"),
+                            Err(_) => format!("Marked done ({who} is busy or closed; switch back if needed)"),
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(browser) = this.copies.get(&pane_slot).and_then(|c| c.browser.clone()) {
+                                browser.update(cx, |b, cx| b.show_notice(notice, cx));
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }));
             copy.browser = Some(browser);
@@ -2271,11 +2333,11 @@ impl AppWindow {
                     // A mod pane: what it shows, no terminal.
                     if let Some(Content::Mod { name, props }) = p.content() {
                         if name == crate::browser::MOD {
-                            let (title, url) = self.copies.get(&p.id)
+                            let (title, url, profile, handoff) = self.copies.get(&p.id)
                                 .and_then(|c| c.browser.as_ref())
                                 .map(|b| {
                                     let b = b.read(cx);
-                                    (b.display_title(), b.url().to_owned())
+                                    (b.display_title(), b.url().to_owned(), b.profile().to_owned(), b.handoff().map(crate::browser::Handoff::to_json))
                                 })
                                 .unwrap_or_else(|| {
                                     let url = props.get("url").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -2286,11 +2348,13 @@ impl AppWindow {
                                         .filter(|t| !t.is_empty() && *t != "Browser" && *t != "about:blank")
                                         .map(str::to_owned)
                                         .unwrap_or_else(|| crate::browser::url_label(&url));
-                                    (title, url)
+                                    let profile = props.get("profile").and_then(Value::as_str).unwrap_or("person").to_owned();
+                                    let handoff = props.get("handoff").and_then(crate::browser::Handoff::from_value).map(|h| h.to_json());
+                                    (title, url, profile, handoff)
                                 });
                             let is_markdown = props.get("markdown_path").and_then(Value::as_str).is_some();
                             let icon = crate::browser::pane_icon(&url, is_markdown);
-                            panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": title, "name": p.title, "url": url, "icon": icon.path, "icon_tint": icon.tint, "icon_color": icon.color, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
+                            panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "space": pr.id, "space_name": m.space_name(pr, &home), "tab": ctx.id, "profile": profile, "title": title, "name": p.title, "url": url, "handoff": handoff, "icon": icon.path, "icon_tint": icon.tint, "icon_color": icon.color, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
                         } else {
                             panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
                         }
@@ -2876,6 +2940,36 @@ impl AppWindow {
         let notification = json!({
             "title": title, "body": place, "level": level,
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
+        });
+        self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
+    }
+
+    /// Tells the person a browser pane needs them: unsettles its tab, plays the
+    /// blocked sound, and shows a clickable toast unless they're looking at it.
+    fn handoff_alert(&mut self, pane: &str, handoff: &crate::browser::Handoff, focusing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ctx) = self.model.tab_of(pane).map(|c| c.id.clone())
+            && self.model.unsettle(&ctx)
+        {
+            self.save();
+        }
+        if settings::get().sounds.enabled {
+            crate::sound::play("blocked");
+        }
+        let looking = self.window_active
+            && (focusing
+                || self
+                    .model
+                    .active_tab()
+                    .is_some_and(|c| c.root.panes().iter().any(|n| n.id == pane)));
+        if looking {
+            return;
+        }
+        let who = handoff.requester_display();
+        let notification = json!({
+            "title": format!("{who} needs you in Browser"),
+            "body": handoff.message,
+            "level": "error",
+            "action": { "name": "pane.focus", "args": { "pane": pane } },
         });
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
     }
@@ -3708,19 +3802,41 @@ impl AppWindow {
                 };
                 let profile = Self::arg(a, "profile").unwrap_or("person");
                 if !matches!(profile, "person" | "agent") { return self.fail("profile must be person or agent"); }
-                let props = json!({"url":url,"profile":profile});
+                let handoff = match a.get("handoff") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => match crate::browser::sanitize_handoff_message(raw) {
+                        Ok(message) => {
+                            let caller = self.pending_browser_caller.clone().unwrap_or_default();
+                            Some(crate::browser::Handoff::new(message, caller.caller, caller.caller_terminal, caller.caller_label))
+                        }
+                        Err(error) => return self.fail(error),
+                    },
+                    Some(_) => return self.fail(format!("{name} handoff must be a string")),
+                };
+                let mut props = json!({"url":url,"profile":profile});
+                if let Some(h) = &handoff {
+                    props["handoff"] = h.to_json();
+                }
                 if !person && matches!(place, Some("right" | "down")) && Self::arg(a, "pane").is_none() {
                     return self.fail("Pass the pane to split explicitly; focused panes are never implicit agent targets");
                 }
                 let Some(focus) = Self::focus_or(a, person) else {
                     return self.fail(format!("{name} focus is true or false"));
                 };
-                let result = match place {
+                let mut result = match place {
                     Some("right") => self.split_mod(Self::owned(a, "pane"), Axis::Row, crate::browser::MOD.into(), props),
                     Some("down") => self.split_mod(Self::owned(a, "pane"), Axis::Column, crate::browser::MOD.into(), props),
                     Some("tab") | None => self.new_mod_tab(Self::owned(a, "space"), Self::arg(a, "name").unwrap_or(""), crate::browser::MOD.into(), props, focus),
                     _ => Err("place must be tab, right, or down (browser.split: right or down)".into()),
                 };
+                if let (Some(h), Ok(value)) = (&handoff, &mut result)
+                    && let Some(pane) = value["pane"].as_str().map(str::to_owned)
+                {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("handoff".into(), h.to_json());
+                    }
+                    self.handoff_alert(&pane, h, focus, window, cx);
+                }
                 self.answer(result);
             }
             "browser.markdown" => {
@@ -3849,6 +3965,50 @@ impl AppWindow {
                     "closed": closed,
                     "entries": entries,
                 })));
+            }
+            "browser.handoff" => {
+                let pane = Self::owned(a, "pane").or_else(|| person.then(|| self.model.focused_pane()).flatten());
+                let Some(pane_id) = pane else { return self.fail("Focus a native browser pane or pass its pane id"); };
+                let Some(view) = self.copies.get(&pane_id).and_then(|c| c.browser.clone()) else {
+                    return self.fail("Focus a native browser pane or pass its pane id");
+                };
+                let clear = match a.get("clear") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return self.fail("browser.handoff clear must be true or false"),
+                };
+                let message = match a.get("message") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => return self.fail("browser.handoff message must be a string"),
+                };
+                let Some(focus) = Self::focus_or(a, false) else {
+                    return self.fail("browser.handoff focus is true or false");
+                };
+                if clear && message.is_some() {
+                    return self.fail("browser.handoff takes message or clear: true, not both");
+                }
+                if clear {
+                    let reply = view.update(cx, |v, cx| v.clear_handoff(cx));
+                    self.answer(Ok(reply));
+                    return;
+                }
+                let Some(raw) = message else {
+                    return self.fail("browser.handoff needs message or clear: true");
+                };
+                let cleaned = match crate::browser::sanitize_handoff_message(raw) {
+                    Ok(m) => m,
+                    Err(error) => return self.fail(error),
+                };
+                let caller = self.pending_browser_caller.clone().unwrap_or_default();
+                let handoff = crate::browser::Handoff::new(cleaned, caller.caller, caller.caller_terminal, caller.caller_label);
+                let reply = view.update(cx, |v, cx| v.set_handoff(handoff.clone(), cx));
+                if focus {
+                    self.model.focus_pane(&pane_id);
+                    self.focused_pane = None;
+                }
+                self.handoff_alert(&pane_id, &handoff, focus, window, cx);
+                self.answer(Ok(reply));
             }
             "browser.navigate" | "browser.back" | "browser.forward" | "browser.reload" | "browser.focus_url" | "browser.find" | "browser.inspect" | "browser.devtools" | "browser.cdp" | "browser.frames" | "browser.snapshot" | "browser.read" | "browser.eval" | "browser.tools" | "browser.tool" | "browser.download" | "browser.upload" | "browser.click" | "browser.type" | "browser.signin" | "browser.press" | "browser.scroll" | "browser.wait" | "browser.screenshot" | "browser.record" => {
                 let pane = Self::owned(a, "pane").or_else(|| person.then(|| self.model.focused_pane()).flatten());
@@ -5099,6 +5259,17 @@ impl AppWindow {
         self.reload_config(window, cx);
     }
 
+    fn resolve_caller_terminal(&self, cmd: &Value) -> Option<String> {
+        let raw = cmd["caller_terminal"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if self.live.contains_key(raw) || self.model.pane_of(raw).is_some() {
+            return Some(raw.to_owned());
+        }
+        self.model.address_of(raw)
+    }
+
     fn browser_caller_identity(&self, cmd: &Value) -> (Option<String>, Option<String>) {
         let terminal = cmd["caller_terminal"]
             .as_str()
@@ -5205,7 +5376,14 @@ impl AppWindow {
                         return;
                     }
                     let target_pane = cmd["args"]["pane"].as_str().map(str::to_owned);
+                    let caller_terminal = self.resolve_caller_terminal(&cmd);
+                    self.pending_browser_caller = Some(BrowserCaller {
+                        caller: cursor_caller,
+                        caller_terminal,
+                        caller_label: cursor_label,
+                    });
                     let value = self.control(cmd, window, cx);
+                    self.pending_browser_caller = None;
                     if value.get("error").is_none()
                         && matches!(name.as_str(), "browser.navigate" | "browser.back" | "browser.forward" | "browser.reload")
                     {

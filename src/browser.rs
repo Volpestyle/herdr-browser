@@ -94,9 +94,160 @@ pub fn opens_files_in_nvim() -> bool {
         .is_some_and(|v| v["file_links"] == "system")
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum BrowserEvent {
     MetaChanged,
+    HandoffFocusCaller(String),
+    HandoffDone {
+        pane: String,
+        profile: String,
+        url: String,
+        caller_terminal: Option<String>,
+        caller_label: Option<String>,
+        message: String,
+        notify_caller: bool,
+    },
+}
+
+pub const HANDOFF_MESSAGE_MAX: usize = 500;
+
+/// Normalize a human-handoff instruction: strip control characters, collapse whitespace,
+/// reject empty text, and bound length to match external consumers (e.g. live handoff cards).
+pub fn sanitize_handoff_message(raw: &str) -> Result<String, String> {
+    let mut cleaned = String::new();
+    let mut pending_space = false;
+    let mut chars = 0usize;
+    for ch in raw.chars() {
+        let is_space = ch.is_whitespace() || ch.is_control();
+        if is_space {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if chars + 1 >= HANDOFF_MESSAGE_MAX {
+                break;
+            }
+            cleaned.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= HANDOFF_MESSAGE_MAX {
+            break;
+        }
+        cleaned.push(ch);
+        chars += 1;
+    }
+    if cleaned.is_empty() {
+        return Err("browser.handoff message must not be empty".into());
+    }
+    Ok(cleaned)
+}
+
+pub fn utc_rfc3339_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc_rfc3339(secs)
+}
+
+fn format_utc_rfc3339(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let sod = unix_secs % 86_400;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    // Howard Hinnant civil-from-days algorithm (UTC, proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub message: String,
+    pub requested_at: String,
+    pub caller: Option<String>,
+    pub caller_terminal: Option<String>,
+    pub caller_label: Option<String>,
+}
+
+impl Handoff {
+    pub fn new(
+        message: String,
+        caller: Option<String>,
+        caller_terminal: Option<String>,
+        caller_label: Option<String>,
+    ) -> Self {
+        Self {
+            message,
+            requested_at: utc_rfc3339_now(),
+            caller: caller.filter(|s| !s.trim().is_empty()),
+            caller_terminal: caller_terminal.filter(|s| !s.trim().is_empty()),
+            caller_label: caller_label.filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let message = sanitize_handoff_message(obj.get("message")?.as_str()?).ok()?;
+        let requested_at = obj
+            .get("requested_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(utc_rfc3339_now);
+        let opt_str = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Some(Self {
+            message,
+            requested_at,
+            caller: opt_str("caller"),
+            caller_terminal: opt_str("caller_terminal"),
+            caller_label: opt_str("caller_label"),
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("message".into(), json!(self.message));
+        map.insert("requested_at".into(), json!(self.requested_at));
+        if let Some(caller) = &self.caller {
+            map.insert("caller".into(), json!(caller));
+        }
+        if let Some(terminal) = &self.caller_terminal {
+            map.insert("caller_terminal".into(), json!(terminal));
+        }
+        if let Some(label) = &self.caller_label {
+            map.insert("caller_label".into(), json!(label));
+        }
+        Value::Object(map)
+    }
+
+    pub fn requester_display(&self) -> String {
+        self.caller_label
+            .as_deref()
+            .or(self.caller_terminal.as_deref())
+            .or(self.caller.as_deref())
+            .unwrap_or("Agent")
+            .to_owned()
+    }
 }
 
 #[derive(Debug)]
@@ -562,6 +713,7 @@ pub struct Browser {
     loading: bool,
     error: Option<String>,
     notice: Option<String>,
+    handoff: Option<Handoff>,
     auth: Option<Auth>,
     external_protocol: Option<ExternalProtocol>,
     media_prompts: Vec<MediaPermission>,
@@ -694,6 +846,7 @@ impl Browser {
             cx.set_global(MediaPermissions::load());
         }
         let media_permissions = cx.observe_global::<MediaPermissions>(|_, cx| cx.notify());
+        let handoff = props.get("handoff").and_then(Handoff::from_value);
         let profile = props
             .get("profile")
             .and_then(Value::as_str)
@@ -751,6 +904,7 @@ impl Browser {
             loading: true,
             error,
             notice: None,
+            handoff,
             auth: None,
             external_protocol: None,
             media_prompts: Vec::new(),
@@ -773,6 +927,64 @@ impl Browser {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub fn handoff(&self) -> Option<&Handoff> {
+        self.handoff.as_ref()
+    }
+
+    pub fn set_handoff(&mut self, handoff: Handoff, cx: &mut Context<Self>) -> Value {
+        let json = handoff.to_json();
+        self.handoff = Some(handoff);
+        cx.emit(BrowserEvent::MetaChanged);
+        cx.notify();
+        json!({"ok": true, "pane": self.pane, "handoff": json})
+    }
+
+    pub fn clear_handoff(&mut self, cx: &mut Context<Self>) -> Value {
+        self.handoff = None;
+        cx.emit(BrowserEvent::MetaChanged);
+        cx.notify();
+        json!({"ok": true, "pane": self.pane, "handoff": Value::Null})
+    }
+
+    pub fn show_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self._notice_dismiss = notice_auto_dismisses(&message).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(NOTICE_AUTO_DISMISS).await;
+                let _ = this.update(cx, |browser, cx| browser.dismiss_notice(cx));
+            })
+        });
+        self.notice = Some(message);
+        cx.notify();
+    }
+
+    fn complete_handoff(&mut self, notify_caller: bool, cx: &mut Context<Self>) {
+        let Some(handoff) = self.handoff.take() else {
+            return;
+        };
+        cx.emit(BrowserEvent::MetaChanged);
+        cx.emit(BrowserEvent::HandoffDone {
+            pane: self.pane.clone(),
+            profile: self.profile.clone(),
+            url: self.url.clone(),
+            caller_terminal: handoff.caller_terminal,
+            caller_label: handoff.caller_label,
+            message: handoff.message,
+            notify_caller,
+        });
+        cx.notify();
+    }
+
+    fn dismiss_handoff(&mut self, cx: &mut Context<Self>) {
+        if self.handoff.take().is_some() {
+            cx.emit(BrowserEvent::MetaChanged);
+            cx.notify();
+        }
     }
 
     pub fn closed_snapshot(
@@ -869,6 +1081,14 @@ impl Browser {
     pub fn persisted_props(&self, existing: &Value) -> Value {
         let mut map = existing.as_object().cloned().unwrap_or_default();
         map.insert("profile".into(), json!(self.profile));
+        match &self.handoff {
+            Some(handoff) => {
+                map.insert("handoff".into(), handoff.to_json());
+            }
+            None => {
+                map.remove("handoff");
+            }
+        }
         let on_markdown = self
             .markdown_url
             .as_deref()
@@ -1437,7 +1657,7 @@ impl Browser {
     }
 
     pub fn inspect(&self) -> Value {
-        let mut out = json!({"engine":"Chromium/CEF", "pane":self.pane, "profile":self.profile, "url":self.url, "title":self.title, "loading":self.loading, "page_error":self.error, "notice":self.notice, "auth":self.auth.as_ref().map(|a| &a.host), "external_protocol":self.external_protocol.as_ref().map(|p| json!({"app":p.app,"scheme":p.scheme,"origin":p.origin})), "visible":self.allowed.get(), "find_open":self.find_open, "find_query":self.find_query, "find_matches":self.find_matches.map(|(a, t)| json!([a, t]))});
+        let mut out = json!({"engine":"Chromium/CEF", "pane":self.pane, "profile":self.profile, "url":self.url, "title":self.title, "loading":self.loading, "page_error":self.error, "notice":self.notice, "handoff":self.handoff.as_ref().map(Handoff::to_json), "auth":self.auth.as_ref().map(|a| &a.host), "external_protocol":self.external_protocol.as_ref().map(|p| json!({"app":p.app,"scheme":p.scheme,"origin":p.origin})), "visible":self.allowed.get(), "find_open":self.find_open, "find_query":self.find_query, "find_matches":self.find_matches.map(|(a, t)| json!([a, t]))});
         #[cfg(target_os = "macos")]
         if let Some(host) = &self.host {
             out["native"] = host.inspect();
@@ -1448,11 +1668,15 @@ impl Browser {
     /// How `herdr-app ls` lists this pane. A person pane's page stays out of the listing:
     /// reading it is `browser.inspect` with `confirmed`, like every other read.
     pub fn listing(&self) -> Value {
-        if self.profile == "agent" {
+        let mut out = if self.profile == "agent" {
             json!({"pane":self.pane, "profile":self.profile, "url":self.url, "title":self.title})
         } else {
             json!({"pane":self.pane, "profile":self.profile})
+        };
+        if let Some(handoff) = &self.handoff {
+            out["handoff"] = handoff.to_json();
         }
+        out
     }
 
     pub fn check_access(&self, args: &Value) -> Result<(), String> {
@@ -2079,6 +2303,117 @@ impl Render for Browser {
             .when_some(suggestions_bar, |el, panel| el.child(panel))
             .when_some(bar, |el, bar| el.child(bar))
             .when_some(find_bar, |el, find_bar| el.child(find_bar))
+            .when_some(self.handoff.clone(), |el, handoff| {
+                let requester = handoff.requester_display();
+                let caller_terminal = handoff.caller_terminal.clone();
+                let has_terminal = caller_terminal.is_some();
+                let caller_pill = div()
+                    .id("browser-handoff-caller")
+                    .flex_none()
+                    .h(px(22.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded_sm()
+                    .bg(color("surface"))
+                    .border_1()
+                    .border_color(color("border"))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color("foreground"))
+                    .when_some(caller_terminal, |pill, terminal| {
+                        pill.cursor_pointer()
+                            .hover(|s| s.bg(color("hover")))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(BrowserEvent::HandoffFocusCaller(terminal.clone()));
+                            }))
+                    })
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .flex_none()
+                            .bg(color("blocked")),
+                    )
+                    .child(requester);
+                let action_btn = |id: &'static str, label: &'static str, primary: bool, notify_caller: bool| {
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .when(primary, |b| b.font_weight(FontWeight::MEDIUM))
+                        .bg(if primary { color("surface") } else { gpui::transparent_black() })
+                        .border_1()
+                        .border_color(if primary { color("blocked") } else { color("border") })
+                        .text_color(color("foreground"))
+                        .hover(|s| s.bg(color("hover")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.complete_handoff(notify_caller, cx);
+                        }))
+                        .child(label)
+                };
+                el.child(
+                    div()
+                        .id("browser-handoff-banner")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .bg(color("popover"))
+                        .border_b_1()
+                        .border_color(color("border"))
+                        .child(
+                            div()
+                                .w(px(3.))
+                                .self_stretch()
+                                .rounded_full()
+                                .flex_none()
+                                .bg(color("blocked")),
+                        )
+                        .child(caller_pill)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(color("foreground"))
+                                .child(handoff.message),
+                        )
+                        .when(has_terminal, |row| {
+                            row.child(action_btn("browser-handoff-done-notify", "Done & tell agent", true, true))
+                                .child(action_btn("browser-handoff-done", "Done", false, false))
+                        })
+                        .when(!has_terminal, |row| {
+                            row.child(action_btn("browser-handoff-done", "Done", true, false))
+                        })
+                        .child(
+                            div()
+                                .id("browser-handoff-dismiss")
+                                .flex_none()
+                                .w(px(24.))
+                                .h(px(24.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_size(px(14.))
+                                .text_color(color("dim"))
+                                .hover(|s| s.bg(color("hover")).text_color(color("foreground")))
+                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_handoff(cx)))
+                                .child("×"),
+                        ),
+                )
+            })
             .when_some(self.notice.clone(), |el, message| {
                 el.child(
                     div()
@@ -2775,6 +3110,101 @@ mod tests {
         browser.read_with(cx, |browser, _| {
             assert!(!browser.suggestions_open);
             assert_eq!(browser.suggestion_index, None);
+        });
+    }
+
+    #[test]
+    fn handoff_message_sanitization_and_rfc3339_formatting() {
+        assert_eq!(
+            super::sanitize_handoff_message("  Sign in\tto\nStripe\r\nnow \x07 ").unwrap(),
+            "Sign in to Stripe now"
+        );
+        assert!(super::sanitize_handoff_message("   \n\t ").is_err());
+        let long = "a".repeat(super::HANDOFF_MESSAGE_MAX + 40);
+        assert_eq!(
+            super::sanitize_handoff_message(&long).unwrap().chars().count(),
+            super::HANDOFF_MESSAGE_MAX
+        );
+        assert_eq!(super::format_utc_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(super::format_utc_rfc3339(1_709_251_199), "2024-02-29T23:59:59Z");
+        assert_eq!(super::format_utc_rfc3339(1_797_372_000), "2026-12-15T22:00:00Z");
+    }
+
+    #[gpui::test]
+    fn handoff_persists_across_navigation_and_respects_person_listing_privacy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_base::init);
+        let (agent_browser, cx) = cx.add_window_view(|window, cx| {
+            super::Browser::new(
+                "browser-handoff-agent",
+                &serde_json::json!({"url": "https://dashboard.stripe.com/login", "profile": "agent"}),
+                window,
+                cx,
+            )
+        });
+        let handoff = super::Handoff::new(
+            "Sign in to Stripe and finish 2FA".into(),
+            Some("t7".into()),
+            Some("t7".into()),
+            Some("Claude · billing".into()),
+        );
+        agent_browser.update_in(cx, |browser, window, cx| {
+            let reply = browser.set_handoff(handoff.clone(), cx);
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["handoff"]["message"], "Sign in to Stripe and finish 2FA");
+            // Navigating during OAuth/MFA redirects must keep the handoff pinned.
+            let _ = browser.navigate("https://dashboard.stripe.com/webhooks", window, cx);
+        });
+        agent_browser.read_with(cx, |browser, _| {
+            let listing = browser.listing();
+            assert_eq!(listing["url"], "https://dashboard.stripe.com/webhooks");
+            assert_eq!(listing["handoff"]["message"], "Sign in to Stripe and finish 2FA");
+            assert_eq!(listing["handoff"]["caller_terminal"], "t7");
+            let persisted = browser.persisted_props(&serde_json::json!({}));
+            assert_eq!(persisted["handoff"]["message"], "Sign in to Stripe and finish 2FA");
+            let inspect = browser.inspect();
+            assert_eq!(inspect["handoff"]["caller_label"], "Claude · billing");
+        });
+
+        // Restoring from persisted props preserves the handoff.
+        let saved = agent_browser.read_with(cx, |b, _| b.persisted_props(&serde_json::json!({})));
+        let (restored, cx2) = cx.add_window_view(|window, cx| {
+            super::Browser::new("browser-handoff-restored", &saved, window, cx)
+        });
+        restored.read_with(cx2, |browser, _| {
+            assert_eq!(
+                browser.handoff().map(|h| h.message.as_str()),
+                Some("Sign in to Stripe and finish 2FA")
+            );
+        });
+
+        // Person pane listing exposes handoff without leaking URL or title.
+        let (person_browser, cx3) = cx.add_window_view(|window, cx| {
+            super::Browser::new(
+                "browser-handoff-person",
+                &serde_json::json!({"url": "https://secret.example.com/private?tok=1", "profile": "person"}),
+                window,
+                cx,
+            )
+        });
+        person_browser.update_in(cx3, |browser, _, cx| {
+            browser.set_handoff(handoff, cx);
+        });
+        person_browser.read_with(cx3, |browser, _| {
+            let listing = browser.listing();
+            assert_eq!(listing["profile"], "person");
+            assert!(listing.get("url").is_none());
+            assert!(listing.get("title").is_none());
+            assert_eq!(listing["handoff"]["message"], "Sign in to Stripe and finish 2FA");
+        });
+        person_browser.update_in(cx3, |browser, _, cx| {
+            let cleared = browser.clear_handoff(cx);
+            assert_eq!(cleared["handoff"], serde_json::Value::Null);
+        });
+        person_browser.read_with(cx3, |browser, _| {
+            assert!(browser.listing().get("handoff").is_none());
+            assert!(browser.persisted_props(&serde_json::json!({})).get("handoff").is_none());
         });
     }
 }
