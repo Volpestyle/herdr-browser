@@ -30,6 +30,15 @@ def main():
     for page in ['one.html', 'two.html']:
         (pages / page).write_text(f'<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>{page}</title><style>body{{font:20px system-ui;padding:24px}}button{{font:inherit}}</style><h1>Native Herdr browser</h1><p>Page {page}. Rendered by native Chromium.</p><button onclick="this.textContent=\'Clicked\'">Click test</button><a href="/two.html">Next page</a><script>if(document.modelContext){{document.modelContext.registerTool({{name:"echo",description:"Echo input",inputSchema:{{type:"object",properties:{{msg:{{type:"string"}}}}}},execute:async(i)=>({{echoed:i.msg,nav:Boolean(navigator.modelContext)}})}});}}document.title="{page} / JavaScript ready"</script>')
     (pages / 'download.bin').write_bytes(b'Herdr native download check\n')
+    (pages / 'sample.pdf').write_bytes(
+        b'%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n'
+        b'2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n'
+        b'3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n'
+        b'4 0 obj<</Length 44>>stream\nBT /F1 24 Tf 72 700 Td (PDF Smoke) Tj ET\nendstream\nendobj\n'
+        b'5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n'
+        b'xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n0000000105 00000 n \n0000000224 00000 n \n0000000318 00000 n \n'
+        b'trailer<</Size 6/Root 1 0 R>>\nstartxref\n386\n%%EOF\n'
+    )
     class Handler(SimpleHTTPRequestHandler):
         def do_GET(self):
             self.server.user_agent = self.headers.get('User-Agent')
@@ -166,6 +175,8 @@ def main():
         command('browser.navigate', pane=pane, url=url + '/download.bin')
         until(lambda: (home / 'downloads/download.bin').exists(), 'native download')
         assert (home / 'downloads/download.bin').read_bytes() == b'Herdr native download check\n'
+        command('browser.navigate', pane=pane, url=url + '/sample.pdf')
+        until(lambda: any(f.get('url', '').startswith('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/') for f in command('browser.frames', pane=pane).get('frames', [])), 'built-in PDF viewer extension frame')
         command('browser.navigate', pane=pane, url=url + '/one.html')
         until(lambda: inspected().get('title') == 'one.html / JavaScript ready', 'page after download')
         command('browser.focus_url', pane=pane)
@@ -206,7 +217,7 @@ def main():
         command('browser.wait', pane=md_pane, text='Live reload confirmed', timeout=10000)
         command('pane.close', pane=md_pane)
         report = {'ok': True, 'home': str(home), 'session': env['HC_SESSION'], 'browser': browser,
-                  'inspection': inspected(), 'user_agent': getattr(server, 'user_agent', None), 'checks': ['background append + caller space routing', 'page load', 'JavaScript', 'back/forward', 'tab next/prev', 'split bounds', 'dialog hide/show', 'toast clip', 'native download', 'address focus', 'markdown viewer', 'markdown live reload']}
+                  'inspection': inspected(), 'user_agent': getattr(server, 'user_agent', None), 'checks': ['background append + caller space routing', 'page load', 'JavaScript', 'back/forward', 'tab next/prev', 'split bounds', 'dialog hide/show', 'toast clip', 'native download', 'built-in PDF viewer', 'address focus', 'markdown viewer', 'markdown live reload']}
         (work / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report, indent=2), flush=True)
         if args.keep:

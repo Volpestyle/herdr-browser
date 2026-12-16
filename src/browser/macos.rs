@@ -180,22 +180,53 @@ fn page_url(browser: Option<&Browser>) -> String {
         .map(|f| CefString::from(&f.url()).to_string())
         .unwrap_or_default()
 }
+// Chromium's built-in component PDF viewer extension (extensions/common/constants.cc).
+const CHROMIUM_PDF_EXTENSION_ID: &str = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
+
 fn web_url(url: &str) -> bool {
     url == "about:blank"
         || url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
+fn blob_inner(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once(':')?;
+    scheme.eq_ignore_ascii_case("blob").then_some(rest)
+}
+fn web_blob_url(url: &str) -> bool {
+    blob_inner(url).is_some_and(|inner| {
+        url::Url::parse(inner)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+    })
+}
+fn pdf_viewer_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "chrome-extension"
+            && u.host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(CHROMIUM_PDF_EXTENSION_ID))
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port().is_none()
+    })
+}
+fn pdf_viewer_blob_url(url: &str) -> bool {
+    blob_inner(url).is_some_and(pdf_viewer_url)
+}
+fn main_frame_url(url: &str) -> bool {
+    web_url(url) || web_blob_url(url)
+}
 fn subframe_url(url: &str) -> bool {
-    if web_url(url) || url == "about:srcdoc" {
+    if web_url(url)
+        || url == "about:srcdoc"
+        || web_blob_url(url)
+        || pdf_viewer_url(url)
+        || pdf_viewer_blob_url(url)
+    {
         return true;
-    }
-    if let Some(inner) = url.strip_prefix("blob:") {
-        return url::Url::parse(inner).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
     }
     url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "data" | "javascript"))
 }
 fn download_url(url: &str) -> bool {
-    if let Some(inner) = url.strip_prefix("blob:") {
-        return url::Url::parse(inner).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    if web_blob_url(url) || pdf_viewer_blob_url(url) {
+        return true;
     }
     url != "about:blank" && web_url(url)
 }
@@ -414,7 +445,7 @@ wrap_request_handler! {
         fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, gesture: i32, _redirect: i32) -> i32 {
             let Some(url) = request.map(|r| CefString::from(&r.url()).to_string()) else { return 0 };
             let is_main = frame.as_deref().is_some_and(|f| f.is_main() != 0);
-            let allowed = if is_main { web_url(&url) } else { subframe_url(&url) };
+            let allowed = if is_main { main_frame_url(&url) } else { subframe_url(&url) };
             if !allowed {
                 if let Some(tx) = &self.tx {
                     prompt_external_protocol(tx, browser.as_deref(), frame.as_deref(), &url, gesture);
@@ -485,12 +516,17 @@ wrap_life_span_handler! {
             // A scripted window.open popup (OAuth sign-in) needs a real window
             // that keeps window.opener; cancelling it makes the page report
             // "popups blocked". Links that ask for a new tab become Herdr tabs.
-            if disposition == WindowOpenDisposition::NEW_POPUP && (url.is_empty() || web_url(&url)) {
+            if disposition == WindowOpenDisposition::NEW_POPUP && (url.is_empty() || main_frame_url(&url)) {
                 if let Some(client) = client { *client = Some(PopupClient::new(self.ask)); }
                 return 0;
             }
             if web_url(&url) {
                 let _ = self.tx.try_send(Event::Open(url));
+            } else if web_blob_url(&url) {
+                // Blob URLs (such as generated PDFs opened via window.open/target=_blank)
+                // stay bound to Chromium's originating storage partition/opener.
+                if let Some(client) = client { *client = Some(PopupClient::new(self.ask)); }
+                return 0;
             } else if external_protocol_scheme(&url).is_some() {
                 prompt_external_protocol(&self.tx, browser.as_deref(), frame.as_deref(), &url, gesture);
             }
@@ -512,7 +548,7 @@ wrap_life_span_handler! {
         }
         fn on_before_popup(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _id: i32, url: Option<&CefString>, _name: Option<&CefString>, disposition: WindowOpenDisposition, _gesture: i32, _features: Option<&PopupFeatures>, _window: Option<&mut WindowInfo>, _client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra: Option<&mut Option<DictionaryValue>>, _no_js: Option<&mut i32>) -> i32 {
             let url = url.map(CefString::to_string).unwrap_or_default();
-            (disposition != WindowOpenDisposition::NEW_POPUP || !(url.is_empty() || web_url(&url))) as i32
+            (disposition != WindowOpenDisposition::NEW_POPUP || !(url.is_empty() || main_frame_url(&url))) as i32
         }
     }
 }
@@ -2894,8 +2930,8 @@ mod tests {
         DEFAULT_AGENT_CURSOR_IDLE_SECS, MAX_AGENT_CURSOR_IDLE_SECS, NEUTRAL_CURSOR_COLOR,
         agent_badge_svg, agent_color, agent_highlight_svg, agent_ripple_svg, badge_origin,
         ctrl_cmd_shortcut, ctrl_shortcut, download_url, external_protocol_app,
-        external_protocol_scheme, local_toast_cutouts, normalize_cursor_label, parse_cursor_prefs,
-        parse_scroll_updates, point_in_cutouts, record_cursor_svg_for_prefs,
+        external_protocol_scheme, local_toast_cutouts, main_frame_url, normalize_cursor_label,
+        parse_cursor_prefs, parse_scroll_updates, point_in_cutouts, record_cursor_svg_for_prefs,
         resolve_cursor_appearance, resolve_pointer_position, same_origin, scrolled_badge_origin,
         scrolled_pointer_position, shortcut, subframe_url,
     };
@@ -2919,16 +2955,36 @@ mod tests {
         assert!(none.is_empty() && cut0 == 0.0);
     }
     #[test]
-    fn subframe_url_blocks_external_protocols() {
+    fn subframe_url_allows_pdf_viewer_and_blocks_external_protocols() {
         assert!(subframe_url("https://example.com/embed"));
         assert!(subframe_url("about:blank"));
         assert!(subframe_url("about:srcdoc"));
         assert!(subframe_url("blob:https://example.com/1234"));
         assert!(subframe_url("data:text/html,hi"));
+        assert!(subframe_url("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html"));
+        assert!(subframe_url("blob:chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/1234"));
+        assert!(!subframe_url("chrome-extension://otherextensionid/index.html"));
+        assert!(!subframe_url("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai.evil.com/index.html"));
+        assert!(!subframe_url("chrome-extension://user@mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html"));
+        assert!(!subframe_url("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai:8080/index.html"));
+        assert!(!subframe_url("blob:chrome-extension://otherextensionid/1234"));
+        assert!(!subframe_url("chrome://settings"));
         assert!(!subframe_url("file:///etc/passwd"));
         assert!(!subframe_url("ssh://evil.example"));
         assert!(!subframe_url("vscode://file/etc/passwd"));
         assert!(!subframe_url("blob:file:///etc/passwd"));
+    }
+    #[test]
+    fn main_frame_url_allows_web_and_web_blobs_only() {
+        assert!(main_frame_url("https://example.com/report.pdf"));
+        assert!(main_frame_url("about:blank"));
+        assert!(main_frame_url("blob:https://example.com/1234"));
+        assert!(main_frame_url("blob:http://127.0.0.1:8080/1234"));
+        assert!(!main_frame_url("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html"));
+        assert!(!main_frame_url("blob:chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/1234"));
+        assert!(!main_frame_url("blob:file:///etc/passwd"));
+        assert!(!main_frame_url("blob:null/1234"));
+        assert!(!main_frame_url("file:///etc/passwd"));
     }
     #[test]
     fn external_protocol_scheme_allows_app_links_and_blocks_dangerous_schemes() {
@@ -3072,6 +3128,9 @@ mod tests {
         assert!(download_url("http://127.0.0.1:8080/report.csv"));
         assert!(download_url("blob:https://appstoreconnect.apple.com/1234-5678"));
         assert!(download_url("blob:http://localhost:3000/abcd"));
+        assert!(download_url("blob:chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/abcd"));
+        assert!(!download_url("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html"));
+        assert!(!download_url("blob:chrome-extension://otherextensionid/abcd"));
         assert!(!download_url("about:blank"));
         assert!(!download_url("file:///etc/passwd"));
         assert!(!download_url("blob:file:///etc/passwd"));
