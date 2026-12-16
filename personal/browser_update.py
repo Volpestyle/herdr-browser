@@ -46,9 +46,9 @@ FEATURE_PATHS = ['Cargo.toml', 'src/main.rs', 'src/model.rs', 'src/window.rs', '
 # personal Mac with proprietary codecs; nothing fetches, uploads or hosts it.
 # Each of his Macs archives that one framework itself, so each has its own digest.
 CEF_FRAMEWORK = 'Chromium Embedded Framework.framework'
-CEF_CODEC_VERSION = '156.0.31'
+CEF_CODEC_VERSION = '158.0.7'
 CEF_CODEC_SHA256 = (
-    'eb739c2f812e4760354d772ed49df1157a37713abe5f1ecfb467533dec05b92d',  # personal Mac, where it was built
+    '81accfb1c9df2a0f9707094a3f1c1488e8b84ecc73c028db1fe662479316db66',  # personal Mac, where it was built
 )
 CEF_CODEC_ARCHIVE = Path.home() / 'cef-build' / f'cef-{CEF_CODEC_VERSION}-codecs-framework.tar.bz2'
 
