@@ -230,6 +230,66 @@ fn download_url(url: &str) -> bool {
     }
     url != "about:blank" && web_url(url)
 }
+fn openable_web_url(url: &str) -> bool {
+    url != "about:blank"
+        && url::Url::parse(url)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+fn data_image_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "data"
+            && u.path()
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+    })
+}
+fn image_action_url(url: &str) -> bool {
+    download_url(url) || data_image_url(url)
+}
+fn copyable_link_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    !trimmed.is_empty() && !trimmed.chars().any(char::is_control)
+}
+unsafe fn write_text_to_pasteboard(pb: *mut AnyObject, text: &str) -> bool {
+    if pb.is_null() {
+        return false;
+    }
+    let _: isize = msg_send![pb, clearContents];
+    let value = NSString::from_str(text);
+    let ptype = NSString::from_str("public.utf8-plain-text");
+    msg_send![pb, setString: &*value, forType: &*ptype]
+}
+fn copy_text_to_pasteboard(text: &str) -> bool {
+    autoreleasepool(|_| unsafe {
+        let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        write_text_to_pasteboard(pb, text)
+    })
+}
+unsafe fn write_png_to_pasteboard(pb: *mut AnyObject, png: &[u8]) -> bool {
+    if pb.is_null() || png.is_empty() {
+        return false;
+    }
+    let _: isize = msg_send![pb, clearContents];
+    let data: *mut AnyObject = msg_send![
+        class!(NSData),
+        dataWithBytes: png.as_ptr().cast::<std::ffi::c_void>(),
+        length: png.len()
+    ];
+    if data.is_null() {
+        return false;
+    }
+    let ptype = NSString::from_str("public.png");
+    msg_send![pb, setData: data, forType: &*ptype]
+}
+fn copy_png_to_pasteboard(png: &[u8]) -> bool {
+    if png.is_empty() {
+        return false;
+    }
+    autoreleasepool(|_| unsafe {
+        let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        write_png_to_pasteboard(pb, png)
+    })
+}
 const BLOCKED_EXTERNAL_SCHEMES: &[&str] = &[
     "http",
     "https",
@@ -570,14 +630,24 @@ wrap_focus_handler! {
 wrap_keyboard_handler! {
     struct Keys;
     impl KeyboardHandler {
-        // Edit shortcuts the page left unhandled. AppKit would hand them to
+        // Edit and save shortcuts the page left unhandled. AppKit would hand them to
         // GPUI's menu, so the event monitor sends them to the page directly.
         fn on_key_event(&self, browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os_event: *mut u8) -> i32 {
             use sys::cef_event_flags_t as Flag;
             let Some(event) = event else { return 0 };
             let held = |flag: Flag| event.modifiers & flag.0 != 0;
             if event.type_ != KeyEventType::RAWKEYDOWN || !held(Flag::EVENTFLAG_COMMAND_DOWN) || held(Flag::EVENTFLAG_CONTROL_DOWN) || held(Flag::EVENTFLAG_ALT_DOWN) { return 0; }
-            let Some(frame) = browser.and_then(|b| b.focused_frame()) else { return 0 };
+            let Some(browser) = browser else { return 0 };
+            if event.windows_key_code == 83 && !held(Flag::EVENTFLAG_SHIFT_DOWN) {
+                let url = page_url(Some(browser));
+                if download_url(&url) {
+                    if let Some(host) = browser.host() {
+                        host.start_download(Some(&url.as_str().into()));
+                    }
+                }
+                return 1;
+            }
+            let Some(frame) = browser.focused_frame() else { return 0 };
             match (event.windows_key_code, held(Flag::EVENTFLAG_SHIFT_DOWN)) {
                 (67, false) => frame.copy(),
                 (86, false) => frame.paste(),
@@ -593,6 +663,22 @@ wrap_keyboard_handler! {
 }
 const MAX_AGENT_DOWNLOAD_BYTES: i64 = 512 * 1024 * 1024;
 
+fn resolve_download_folder(ask: bool) -> Result<std::path::PathBuf, ()> {
+    if ask && let Some(home) = std::env::var_os("HOME") {
+        let downloads = std::path::PathBuf::from(home).join("Downloads");
+        if downloads.is_dir() {
+            return Ok(downloads);
+        }
+    }
+    let folder = crate::mods::app_dir().join("downloads");
+    std::fs::create_dir_all(&folder).map_err(|_| ())?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(folder)
+}
+
 wrap_download_handler! {
     // A person sees Chromium's save dialog; agent downloads save to the app home.
     struct Download { tx: Option<Tx>, ask: bool }
@@ -607,17 +693,12 @@ wrap_download_handler! {
                 }
                 return 1;
             }
-            let folder = crate::mods::app_dir().join("downloads");
-            if std::fs::create_dir_all(&folder).is_err() {
+            let Ok(folder) = resolve_download_folder(self.ask) else {
                 if let Some(tx) = &self.tx {
                     let _ = tx.try_send(Event::Notice("Cannot create downloads folder".into()));
                 }
                 return 1;
-            }
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700));
-            }
+            };
             let suggested = name.map(CefString::to_string).unwrap_or_else(|| "download".into());
             let clean = std::path::Path::new(&suggested)
                 .file_name()
@@ -633,7 +714,7 @@ wrap_download_handler! {
             }
             if let Some(callback) = callback {
                 callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), self.ask as i32);
-                if let Some(tx) = &self.tx {
+                if !self.ask && let Some(tx) = &self.tx {
                     let _ = tx.try_send(Event::Notice(format!("Downloading to {}", path.display())));
                 }
             }
@@ -837,6 +918,338 @@ wrap_permission_handler! {
     }
 }
 
+const MENU_OPEN_LINK_NEW_TAB: i32 = sys::cef_menu_id_t::MENU_ID_USER_FIRST as i32;
+const MENU_COPY_LINK_ADDRESS: i32 = MENU_OPEN_LINK_NEW_TAB + 1;
+const MENU_OPEN_IMAGE_NEW_TAB: i32 = MENU_OPEN_LINK_NEW_TAB + 2;
+const MENU_SAVE_IMAGE_AS: i32 = MENU_OPEN_LINK_NEW_TAB + 3;
+const MENU_COPY_IMAGE: i32 = MENU_OPEN_LINK_NEW_TAB + 4;
+const MENU_COPY_IMAGE_ADDRESS: i32 = MENU_OPEN_LINK_NEW_TAB + 5;
+const MENU_SAVE_PAGE_AS: i32 = MENU_OPEN_LINK_NEW_TAB + 6;
+const MENU_INSPECT: i32 = MENU_OPEN_LINK_NEW_TAB + 7;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ContextMenuInput {
+    is_custom: bool,
+    link_url: String,
+    unfiltered_link_url: String,
+    is_image: bool,
+    has_image_contents: bool,
+    source_url: String,
+    page_url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuEntry {
+    Item(i32, &'static str),
+    Separator,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ContextMenuPlan {
+    top: Vec<MenuEntry>,
+    insert_reload: bool,
+    insert_save_page: bool,
+    inspect_separator: bool,
+    append_inspect: bool,
+}
+
+fn plan_context_menu(
+    input: &ContextMenuInput,
+    has_back_or_forward: bool,
+    has_reload: bool,
+    has_print: bool,
+    has_view_source: bool,
+    initial_count: usize,
+) -> ContextMenuPlan {
+    if input.is_custom {
+        return ContextMenuPlan::default();
+    }
+    let copy_link = if !input.unfiltered_link_url.is_empty() {
+        input.unfiltered_link_url.as_str()
+    } else {
+        input.link_url.as_str()
+    };
+    let mut link_group = Vec::new();
+    if openable_web_url(&input.link_url) {
+        link_group.push(MenuEntry::Item(MENU_OPEN_LINK_NEW_TAB, "Open Link in New Tab"));
+    }
+    if copyable_link_url(copy_link) {
+        link_group.push(MenuEntry::Item(MENU_COPY_LINK_ADDRESS, "Copy Link Address"));
+    }
+
+    let mut image_group = Vec::new();
+    let mut has_save_image = false;
+    if input.is_image {
+        if openable_web_url(&input.source_url) {
+            image_group.push(MenuEntry::Item(MENU_OPEN_IMAGE_NEW_TAB, "Open Image in New Tab"));
+        }
+        if image_action_url(&input.source_url) {
+            has_save_image = true;
+            image_group.push(MenuEntry::Item(MENU_SAVE_IMAGE_AS, "Save Image As\u{2026}"));
+            if input.has_image_contents {
+                image_group.push(MenuEntry::Item(MENU_COPY_IMAGE, "Copy Image"));
+            }
+            image_group.push(MenuEntry::Item(MENU_COPY_IMAGE_ADDRESS, "Copy Image Address"));
+        }
+    }
+
+    let mut top = Vec::new();
+    if !link_group.is_empty() {
+        top.extend(link_group);
+        if !image_group.is_empty() {
+            top.push(MenuEntry::Separator);
+        }
+    }
+    if !image_group.is_empty() {
+        top.extend(image_group);
+    }
+    if !top.is_empty() && initial_count > 0 {
+        top.push(MenuEntry::Separator);
+    }
+
+    let insert_save_page = has_print && !has_save_image && download_url(&input.page_url);
+    let has_items = initial_count > 0 || !top.is_empty();
+    ContextMenuPlan {
+        top,
+        insert_reload: has_back_or_forward && !has_reload,
+        insert_save_page,
+        inspect_separator: !has_view_source && has_items,
+        append_inspect: true,
+    }
+}
+
+fn best_image_png(image: &Image) -> Option<Vec<u8>> {
+    if image.is_empty() != 0 {
+        return None;
+    }
+    let mut best_scale = 1.0_f32;
+    let mut best_area = 0_u64;
+    for probe in [1.0_f32, 2.0, 3.0] {
+        let (mut actual, mut w, mut h) = (0.0_f32, 0_i32, 0_i32);
+        if image.representation_info(probe, Some(&mut actual), Some(&mut w), Some(&mut h)) != 0
+            && w > 0
+            && h > 0
+        {
+            let area = (w as u64) * (h as u64);
+            if area > best_area {
+                best_area = area;
+                best_scale = actual;
+            }
+        }
+    }
+    let (mut w, mut h) = (0_i32, 0_i32);
+    let png = image.as_png(best_scale, 1, Some(&mut w), Some(&mut h))?;
+    let size = png.size();
+    if size == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; size];
+    let written = png.data(Some(&mut bytes), 0);
+    if written == 0 {
+        return None;
+    }
+    bytes.truncate(written);
+    Some(bytes)
+}
+
+wrap_download_image_callback! {
+    struct CopyImageCallback { tx: Tx, closing: Rc<Cell<bool>> }
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            _http_status_code: i32,
+            image: Option<&mut Image>,
+        ) {
+            if self.closing.get() {
+                return;
+            }
+            let ok = image
+                .and_then(|img| best_image_png(img))
+                .is_some_and(|png| copy_png_to_pasteboard(&png));
+            let msg = if ok {
+                "Image copied to clipboard"
+            } else {
+                "Could not copy image"
+            };
+            let _ = self.tx.try_send(Event::Notice(msg.into()));
+        }
+    }
+}
+
+// Child views on macOS always run in CEF's Alloy style, whose default context
+// menu only includes Back, Forward, Print, View Source, and text editing.
+wrap_context_menu_handler! {
+    struct ContextMenu { tx: Tx, closing: Rc<Cell<bool>> }
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            let (Some(params), Some(model)) = (params, model) else { return };
+            let input = ContextMenuInput {
+                is_custom: params.is_custom_menu() != 0,
+                link_url: CefString::from(&params.link_url()).to_string(),
+                unfiltered_link_url: CefString::from(&params.unfiltered_link_url()).to_string(),
+                is_image: params.media_type() == ContextMenuMediaType::IMAGE,
+                has_image_contents: params.has_image_contents() != 0,
+                source_url: CefString::from(&params.source_url()).to_string(),
+                page_url: CefString::from(&params.page_url()).to_string(),
+            };
+            let back_idx = model.index_of(MenuId::BACK.get_raw() as i32);
+            let fwd_idx = model.index_of(MenuId::FORWARD.get_raw() as i32);
+            let reload_idx = model.index_of(MenuId::RELOAD.get_raw() as i32);
+            let print_idx = model.index_of(MenuId::PRINT.get_raw() as i32);
+            let view_source_idx = model.index_of(MenuId::VIEW_SOURCE.get_raw() as i32);
+            let plan = plan_context_menu(
+                &input,
+                back_idx >= 0 || fwd_idx >= 0,
+                reload_idx >= 0,
+                print_idx >= 0,
+                view_source_idx >= 0,
+                model.count(),
+            );
+            for (idx, entry) in plan.top.iter().enumerate() {
+                match *entry {
+                    MenuEntry::Item(id, label) => {
+                        model.insert_item_at(idx, id, Some(&label.into()));
+                    }
+                    MenuEntry::Separator => {
+                        model.insert_separator_at(idx);
+                    }
+                }
+            }
+            if plan.insert_reload {
+                let fwd = model.index_of(MenuId::FORWARD.get_raw() as i32);
+                let back = model.index_of(MenuId::BACK.get_raw() as i32);
+                if let Some(after) = (fwd >= 0).then_some(fwd).or_else(|| (back >= 0).then_some(back)) {
+                    model.insert_item_at(
+                        (after + 1) as usize,
+                        MenuId::RELOAD.get_raw() as i32,
+                        Some(&"Reload".into()),
+                    );
+                }
+            }
+            if plan.insert_save_page {
+                let print = model.index_of(MenuId::PRINT.get_raw() as i32);
+                if print >= 0 {
+                    model.insert_item_at(print as usize, MENU_SAVE_PAGE_AS, Some(&"Save As\u{2026}".into()));
+                }
+            }
+            if plan.append_inspect {
+                if plan.inspect_separator {
+                    let count = model.count();
+                    if count > 0 && model.type_at(count - 1) != MenuItemType::SEPARATOR {
+                        model.add_separator();
+                    }
+                }
+                model.add_item(MENU_INSPECT, Some(&"Inspect".into()));
+            }
+        }
+        fn on_context_menu_command(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            command_id: i32,
+            _event_flags: EventFlags,
+        ) -> i32 {
+            if command_id == MenuId::RELOAD.get_raw() as i32 {
+                if let Some(browser) = browser {
+                    browser.reload();
+                }
+                return 1;
+            }
+            match command_id {
+                MENU_OPEN_LINK_NEW_TAB => {
+                    let url = params.map(|p| CefString::from(&p.link_url()).to_string()).unwrap_or_default();
+                    if openable_web_url(&url) {
+                        let _ = self.tx.try_send(Event::Open(url));
+                    }
+                    1
+                }
+                MENU_COPY_LINK_ADDRESS => {
+                    let url = params
+                        .map(|p| {
+                            let unfiltered = CefString::from(&p.unfiltered_link_url()).to_string();
+                            if !unfiltered.is_empty() {
+                                unfiltered
+                            } else {
+                                CefString::from(&p.link_url()).to_string()
+                            }
+                        })
+                        .unwrap_or_default();
+                    if copyable_link_url(&url) {
+                        copy_text_to_pasteboard(&url);
+                    }
+                    1
+                }
+                MENU_OPEN_IMAGE_NEW_TAB => {
+                    let url = params.map(|p| CefString::from(&p.source_url()).to_string()).unwrap_or_default();
+                    if openable_web_url(&url) {
+                        let _ = self.tx.try_send(Event::Open(url));
+                    }
+                    1
+                }
+                MENU_SAVE_IMAGE_AS => {
+                    let url = params.map(|p| CefString::from(&p.source_url()).to_string()).unwrap_or_default();
+                    if image_action_url(&url)
+                        && let Some(host) = browser.and_then(|b| b.host())
+                    {
+                        host.start_download(Some(&url.as_str().into()));
+                    }
+                    1
+                }
+                MENU_COPY_IMAGE => {
+                    let url = params.map(|p| CefString::from(&p.source_url()).to_string()).unwrap_or_default();
+                    if image_action_url(&url)
+                        && let Some(host) = browser.and_then(|b| b.host())
+                    {
+                        let mut cb = CopyImageCallback::new(self.tx.clone(), self.closing.clone());
+                        host.download_image(Some(&url.as_str().into()), 0, 0, 0, Some(&mut cb));
+                    }
+                    1
+                }
+                MENU_COPY_IMAGE_ADDRESS => {
+                    let url = params.map(|p| CefString::from(&p.source_url()).to_string()).unwrap_or_default();
+                    if image_action_url(&url) {
+                        copy_text_to_pasteboard(&url);
+                    }
+                    1
+                }
+                MENU_SAVE_PAGE_AS => {
+                    let url = params
+                        .map(|p| CefString::from(&p.page_url()).to_string())
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| page_url(browser.as_deref()));
+                    if download_url(&url)
+                        && let Some(host) = browser.and_then(|b| b.host())
+                    {
+                        host.start_download(Some(&url.as_str().into()));
+                    }
+                    1
+                }
+                MENU_INSPECT => {
+                    let point = params.map(|p| Point { x: p.xcoord(), y: p.ycoord() });
+                    if let Some(host) = browser.and_then(|b| b.host()) {
+                        host.show_dev_tools(
+                            Some(&WindowInfo::default()),
+                            None,
+                            Some(&BrowserSettings::default()),
+                            point.as_ref(),
+                        );
+                    }
+                    1
+                }
+                _ => 0,
+            }
+        }
+    }
+}
+
 wrap_client! {
     struct PageClient { tx: Tx, ask: bool, gate: Arc<AtomicBool>, browser: std::rc::Weak<RefCell<Option<Browser>>>, closing: Rc<Cell<bool>>, pending: Rc<Cell<bool>>, container: Retained<NSView> }
     impl Client {
@@ -849,6 +1262,7 @@ wrap_client! {
         fn download_handler(&self) -> Option<DownloadHandler> { Some(Download::new(Some(self.tx.clone()), self.ask)) }
         fn find_handler(&self) -> Option<FindHandler> { Some(Find::new(self.tx.clone())) }
         fn permission_handler(&self) -> Option<PermissionHandler> { Some(Permissions::new(Some(self.tx.clone()), self.ask)) }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(ContextMenu::new(self.tx.clone(), self.closing.clone())) }
     }
 }
 struct CursorLayers {
@@ -2567,9 +2981,9 @@ impl Host {
                 let _ = tx.try_send(Event::FindNext(!shift));
                 return std::ptr::null_mut();
             }
-            // The page sees the edit shortcuts first (Linear copies an issue on
-            // Cmd+C); Keys runs the command for the ones it leaves unhandled.
-            if matches!((key.as_str(), shift), ("c" | "v" | "x" | "a" | "z", false) | ("z", true))
+            // The page sees edit and save shortcuts first (Linear copies an issue on
+            // Cmd+C, web editors save on Cmd+S); Keys runs the fallback when unhandled.
+            if matches!((key.as_str(), shift), ("c" | "v" | "x" | "a" | "z" | "s", false) | ("z", true))
                 && let Some(responder) = event_window.firstResponder()
             {
                 responder.keyDown(e);
@@ -2926,14 +3340,19 @@ impl Drop for Host {
 #[cfg(test)]
 mod tests {
     use super::{
-        AGENT_COLORS, AGENT_CURSOR, CUTE_AGENT_CURSOR, CURSOR_SIZE, CursorPrefs, CursorStyle,
-        DEFAULT_AGENT_CURSOR_IDLE_SECS, MAX_AGENT_CURSOR_IDLE_SECS, NEUTRAL_CURSOR_COLOR,
-        agent_badge_svg, agent_color, agent_highlight_svg, agent_ripple_svg, badge_origin,
-        ctrl_cmd_shortcut, ctrl_shortcut, download_url, external_protocol_app,
-        external_protocol_scheme, local_toast_cutouts, main_frame_url, normalize_cursor_label,
-        parse_cursor_prefs, parse_scroll_updates, point_in_cutouts, record_cursor_svg_for_prefs,
+        AGENT_COLORS, AGENT_CURSOR, CUTE_AGENT_CURSOR, CURSOR_SIZE, ContextMenuInput,
+        ContextMenuPlan, CursorPrefs, CursorStyle, DEFAULT_AGENT_CURSOR_IDLE_SECS,
+        MAX_AGENT_CURSOR_IDLE_SECS, MENU_COPY_IMAGE, MENU_COPY_IMAGE_ADDRESS,
+        MENU_COPY_LINK_ADDRESS, MENU_OPEN_IMAGE_NEW_TAB, MENU_OPEN_LINK_NEW_TAB,
+        MENU_SAVE_IMAGE_AS, MenuEntry, NEUTRAL_CURSOR_COLOR, agent_badge_svg, agent_color,
+        agent_highlight_svg, agent_ripple_svg, badge_origin, copyable_link_url, ctrl_cmd_shortcut,
+        ctrl_shortcut, data_image_url, download_url, external_protocol_app,
+        external_protocol_scheme, image_action_url, local_toast_cutouts, main_frame_url,
+        normalize_cursor_label, openable_web_url, parse_cursor_prefs, parse_scroll_updates,
+        plan_context_menu, point_in_cutouts, record_cursor_svg_for_prefs,
         resolve_cursor_appearance, resolve_pointer_position, same_origin, scrolled_badge_origin,
-        scrolled_pointer_position, shortcut, subframe_url,
+        scrolled_pointer_position, shortcut, subframe_url, write_png_to_pasteboard,
+        write_text_to_pasteboard,
     };
     #[test]
     fn local_toast_cutouts_punches_only_intersecting_toast_rects() {
@@ -3306,5 +3725,240 @@ mod tests {
         let unshifted = scrolled_badge_origin(100.0, 150.0, 0.0, 0.0, 80.0, 20.0, 800.0, 600.0);
         let shifted = scrolled_badge_origin(100.0, 150.0, 12.5, 240.0, 80.0, 20.0, 800.0, 600.0);
         assert_eq!((unshifted.0 - shifted.0, unshifted.1 - shifted.1), (12.5, 240.0));
+    }
+    #[test]
+    fn context_menu_url_helpers_allow_images_and_block_unsafe_schemes() {
+        assert!(openable_web_url("http://127.0.0.1:18488/.local/aerospace-jetpacks/aerodynamics-spec.jpg?v=1"));
+        assert!(openable_web_url("https://example.com/a.png"));
+        assert!(!openable_web_url("about:blank"));
+        assert!(!openable_web_url("data:image/png;base64,iVBORw0KGgo="));
+        assert!(!openable_web_url("blob:https://example.com/1234"));
+        assert!(!openable_web_url("file:///etc/passwd"));
+        assert!(!openable_web_url("javascript:alert(1)"));
+
+        assert!(data_image_url("data:image/png;base64,iVBORw0KGgo="));
+        assert!(data_image_url("DATA:IMAGE/JPEG;base64,/9j/4AAQ"));
+        assert!(data_image_url("data:image/svg+xml,<svg/>"));
+        assert!(!data_image_url("data:text/html,<script>alert(1)</script>"));
+        assert!(!data_image_url("data:text/plain,hello"));
+        assert!(!data_image_url("https://example.com/a.png"));
+
+        assert!(image_action_url("http://127.0.0.1:18488/a.jpg?v=1"));
+        assert!(image_action_url("https://example.com/a.webp"));
+        assert!(image_action_url("blob:https://example.com/1234"));
+        assert!(image_action_url("data:image/png;base64,iVBORw0KGgo="));
+        assert!(!image_action_url("file:///etc/passwd"));
+        assert!(!image_action_url("chrome://settings"));
+        assert!(!image_action_url("data:text/html,hi"));
+        assert!(!image_action_url("blob:file:///etc/passwd"));
+        assert!(!image_action_url("javascript:alert(1)"));
+
+        assert!(copyable_link_url("https://example.com"));
+        assert!(copyable_link_url("mailto:test@example.com"));
+        assert!(!copyable_link_url("   "));
+        assert!(!copyable_link_url("https://example.com/\nfoo"));
+    }
+    #[test]
+    fn context_menu_plan_covers_images_links_pages_and_custom_menus() {
+        let img_url = "http://127.0.0.1:18488/.local/aerospace-jetpacks/aerodynamics-spec.jpg?v=1";
+        let image_plan = plan_context_menu(
+            &ContextMenuInput {
+                is_image: true,
+                has_image_contents: true,
+                source_url: img_url.into(),
+                page_url: img_url.into(),
+                ..Default::default()
+            },
+            true,
+            false,
+            true,
+            true,
+            5,
+        );
+        assert_eq!(
+            image_plan,
+            ContextMenuPlan {
+                top: vec![
+                    MenuEntry::Item(MENU_OPEN_IMAGE_NEW_TAB, "Open Image in New Tab"),
+                    MenuEntry::Item(MENU_SAVE_IMAGE_AS, "Save Image As\u{2026}"),
+                    MenuEntry::Item(MENU_COPY_IMAGE, "Copy Image"),
+                    MenuEntry::Item(MENU_COPY_IMAGE_ADDRESS, "Copy Image Address"),
+                    MenuEntry::Separator,
+                ],
+                insert_reload: true,
+                insert_save_page: false,
+                inspect_separator: false,
+                append_inspect: true,
+            }
+        );
+
+        let linked_image = plan_context_menu(
+            &ContextMenuInput {
+                link_url: "https://example.com/post".into(),
+                unfiltered_link_url: "https://example.com/post".into(),
+                is_image: true,
+                has_image_contents: true,
+                source_url: "https://cdn.example.com/pic.png".into(),
+                page_url: "https://example.com".into(),
+                ..Default::default()
+            },
+            true,
+            false,
+            true,
+            true,
+            5,
+        );
+        assert_eq!(
+            linked_image.top,
+            vec![
+                MenuEntry::Item(MENU_OPEN_LINK_NEW_TAB, "Open Link in New Tab"),
+                MenuEntry::Item(MENU_COPY_LINK_ADDRESS, "Copy Link Address"),
+                MenuEntry::Separator,
+                MenuEntry::Item(MENU_OPEN_IMAGE_NEW_TAB, "Open Image in New Tab"),
+                MenuEntry::Item(MENU_SAVE_IMAGE_AS, "Save Image As\u{2026}"),
+                MenuEntry::Item(MENU_COPY_IMAGE, "Copy Image"),
+                MenuEntry::Item(MENU_COPY_IMAGE_ADDRESS, "Copy Image Address"),
+                MenuEntry::Separator,
+            ]
+        );
+
+        let data_img = plan_context_menu(
+            &ContextMenuInput {
+                is_image: true,
+                has_image_contents: true,
+                source_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                page_url: "https://example.com".into(),
+                ..Default::default()
+            },
+            true,
+            false,
+            true,
+            true,
+            5,
+        );
+        assert_eq!(
+            data_img.top,
+            vec![
+                MenuEntry::Item(MENU_SAVE_IMAGE_AS, "Save Image As\u{2026}"),
+                MenuEntry::Item(MENU_COPY_IMAGE, "Copy Image"),
+                MenuEntry::Item(MENU_COPY_IMAGE_ADDRESS, "Copy Image Address"),
+                MenuEntry::Separator,
+            ]
+        );
+
+        let broken_img = plan_context_menu(
+            &ContextMenuInput {
+                is_image: true,
+                has_image_contents: false,
+                source_url: "https://example.com/missing.png".into(),
+                page_url: "https://example.com".into(),
+                ..Default::default()
+            },
+            true,
+            false,
+            true,
+            true,
+            5,
+        );
+        assert_eq!(
+            broken_img.top,
+            vec![
+                MenuEntry::Item(MENU_OPEN_IMAGE_NEW_TAB, "Open Image in New Tab"),
+                MenuEntry::Item(MENU_SAVE_IMAGE_AS, "Save Image As\u{2026}"),
+                MenuEntry::Item(MENU_COPY_IMAGE_ADDRESS, "Copy Image Address"),
+                MenuEntry::Separator,
+            ]
+        );
+
+        let page_only = plan_context_menu(
+            &ContextMenuInput {
+                page_url: "https://example.com/doc".into(),
+                ..Default::default()
+            },
+            true,
+            false,
+            true,
+            true,
+            5,
+        );
+        assert!(page_only.top.is_empty());
+        assert!(page_only.insert_reload);
+        assert!(page_only.insert_save_page);
+        assert!(!page_only.inspect_separator);
+        assert!(page_only.append_inspect);
+
+        let selection_only = plan_context_menu(
+            &ContextMenuInput {
+                page_url: "https://example.com/doc".into(),
+                ..Default::default()
+            },
+            false,
+            false,
+            false,
+            false,
+            1,
+        );
+        assert!(selection_only.top.is_empty());
+        assert!(!selection_only.insert_reload);
+        assert!(!selection_only.insert_save_page);
+        assert!(selection_only.inspect_separator);
+        assert!(selection_only.append_inspect);
+
+        let custom = plan_context_menu(
+            &ContextMenuInput {
+                is_custom: true,
+                is_image: true,
+                has_image_contents: true,
+                source_url: img_url.into(),
+                ..Default::default()
+            },
+            true,
+            false,
+            true,
+            true,
+            5,
+        );
+        assert_eq!(custom, ContextMenuPlan::default());
+    }
+    #[test]
+    fn pasteboard_helpers_round_trip_text_and_png_without_touching_general_clipboard() {
+        use objc2::{class, msg_send, rc::autoreleasepool, runtime::AnyObject};
+        use objc2_foundation::NSString;
+
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        autoreleasepool(|_| unsafe {
+            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            assert!(!pb.is_null());
+
+            assert!(write_text_to_pasteboard(pb, "https://example.com/a.jpg"));
+            let str_type = NSString::from_str("public.utf8-plain-text");
+            let read_str: *mut NSString = msg_send![pb, stringForType: &*str_type];
+            assert!(!read_str.is_null());
+            assert_eq!((*read_str).to_string(), "https://example.com/a.jpg");
+
+            assert!(!write_png_to_pasteboard(pb, &[]));
+            assert!(write_png_to_pasteboard(pb, PNG_1X1));
+            let png_type = NSString::from_str("public.png");
+            let data: *mut AnyObject = msg_send![pb, dataForType: &*png_type];
+            assert!(!data.is_null());
+            let len: usize = msg_send![data, length];
+            let ptr: *const std::ffi::c_void = msg_send![data, bytes];
+            assert_eq!(len, PNG_1X1.len());
+            assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>(), len), PNG_1X1);
+
+            let img_alloc: *mut AnyObject = msg_send![class!(NSImage), alloc];
+            let img: *mut AnyObject = msg_send![img_alloc, initWithPasteboard: pb];
+            assert!(!img.is_null());
+            let _: () = msg_send![img, release];
+
+            let _: () = msg_send![pb, releaseGlobally];
+        });
     }
 }
