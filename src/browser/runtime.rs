@@ -116,17 +116,27 @@ wrap_app! {
             if std::env::var_os("HERDR_BROWSER_TEST_KEYCHAIN").is_some() {
                 line.append_switch(Some(&"use-mock-keychain".into()));
             }
+            // Chromium's "sign in with" (FedCM) prompt needs a Chrome window. In a pane it
+            // dereferences a missing one, so a restored tab that asks for it closed the app
+            // on every start. Without the API, sites fall back to their own sign-in.
+            add_to_list(line, "disable-features", "FedCm");
+            add_to_list(line, "disable-blink-features", "FedCm");
             if super::cdp::reserved() {
                 line.append_switch(Some(&"remote-debugging-pipe".into()));
                 // The pipe alone makes every page report navigator.webdriver, so
                 // Cloudflare loops its human check on the person's own browsing.
-                line.append_switch_with_value(
-                    Some(&"disable-blink-features".into()),
-                    Some(&"AutomationControlled".into()),
-                );
+                add_to_list(line, "disable-blink-features", "AutomationControlled");
             }
         }
     }
+}
+
+/// Appending a switch replaces its value; these two hold comma-separated lists.
+fn add_to_list(line: &mut CommandLine, switch: &str, item: &str) {
+    let name = CefString::from(switch);
+    let current = CefString::from(&line.switch_value(Some(&name))).to_string();
+    let value = if current.is_empty() { item.to_string() } else { format!("{current},{item}") };
+    line.append_switch_with_value(Some(&name), Some(&value.as_str().into()));
 }
 
 extern "C-unwind" fn sending(_: &AnyObject, _: Sel) -> Bool {
