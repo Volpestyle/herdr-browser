@@ -1,7 +1,7 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
-import { AgentList, groupedBySpace } from "./agents.js";
+import { agents, checking, keys, layout, openOverlay, panes, props, run, spaces, theme, updates, window } from "herdr";
+import { AgentList, browserHandoffs, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
@@ -13,8 +13,8 @@ export default class SheetSide extends View {
     this.part = options?.part ?? "spaces";
     const persist = !checking();
     if (this.part === "spaces") {
-      this.spaces = new SpaceList(cx, persist);
       this.scroll = ScrollHandle.new();
+      this.spaces = new SpaceList(cx, persist, this.scroll);
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
     }
@@ -55,11 +55,12 @@ export default class SheetSide extends View {
 
   // "Agents 12": the window has no status row to count them. Grouped by space, no
   // "Needs you" group says how many need you, so the heading does.
-  agentsTitle(t) {
+  agentsTitle(t, handoffCount = 0) {
     const list = agents();
-    const needs = groupedBySpace() ? list.filter(a => a.status === "blocked").length : 0;
+    const total = list.length + handoffCount;
+    const needs = groupedBySpace() ? list.filter(a => a.status === "blocked").length + handoffCount : 0;
     return h_flex().gap(6).items_center().child("Agents")
-      .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(list.length))))
+      .when(total > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(total))))
       .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
   }
 
@@ -90,12 +91,12 @@ export default class SheetSide extends View {
   }
 
   revealSpace() {
-    if (this.spaces.activeAt >= 0) this.scroll.scroll_to_item(this.spaces.activeAt);
+    if (!this.spaces.isDragging() && this.spaces.activeAt >= 0) this.scroll.scroll_to_item(this.spaces.activeAt);
   }
 
   cancelSpaceDrag(cx) {
-    if (this.spaces.pressed === null) return;
-    this.spaces.pressed = this.spaces.over = null;
+    if (!this.spaces.pressed && !this.spaces.tabPressed) return;
+    this.spaces.clearDrag();
     cx.notify();
   }
 
@@ -104,15 +105,22 @@ export default class SheetSide extends View {
     const allSpaces = spaces();
     const spaceRows = this.spaces.rows(t, narrow, allSpaces);
     const active = allSpaces.find(s => s.active)?.id;
-    if (active !== this.revealed || this.spaces.activeAt !== this.revealedAt || this.narrow !== narrow) {
+    if (!this.spaces.isDragging() && (active !== this.revealed || this.spaces.activeAt !== this.revealedAt || this.narrow !== narrow)) {
       this.revealed = active;
       this.revealedAt = this.spaces.activeAt;
       this.narrow = narrow;
       this.revealSpace();
     }
-    return v_flex().size_full().min_h(0).text_size(13)
+    return v_flex().id("sheet-spaces-root").size_full().min_h(0).text_size(13)
       .on_window_mouse_move((e, cx) => {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
+      })
+      .on_mouse_move((e, cx) => this.spaces.updateDragScroll(e, cx))
+      .on_hover(hovered => {
+        if (!hovered) {
+          this.spaces.dragScrollDir = 0;
+          this.spaces.dragScrollIndex = -1;
+        }
       })
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, width))))
       .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
@@ -121,26 +129,36 @@ export default class SheetSide extends View {
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {
-          if (this.spaces.activeAt < 0) return;
+          if (this.spaces.isDragging() || this.spaces.activeAt < 0) return;
           this.revealSpace();
           cx.notify();
         })
-        .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
+        .on_mouse_up("left", (_e, cx) => {
+          if (this.spaces.pressed !== null) {
+            this.spaces.finishSpaceDrag(null, cx);
+          } else if (this.spaces.tabPressed) {
+            this.spaces.clearDrag();
+            cx.notify();
+          }
+        })
         .children(spaceRows));
   }
 
   agentList(t, narrow) {
     const grouped = groupedBySpace();
+    const allPanes = panes();
+    const handoffs = browserHandoffs(allPanes);
+    const handoffCount = handoffs.length;
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
       () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
     return v_flex().size_full().min_h(0).text_size(13)
-      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6).child(sort)))
-      .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
+      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t, handoffCount)).mx(8).mt(6).child(sort)))
+      .when(!narrow && agents().length === 0 && handoffCount === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
-        .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow)))
+        .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow, allPanes, handoffs)))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));

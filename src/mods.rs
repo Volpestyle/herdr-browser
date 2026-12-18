@@ -99,7 +99,11 @@ pub fn write_workspace() -> std::io::Result<()> {
         (
             "spaces",
             Instance { name: "sheet-side".into(), props: json!({"part": "spaces"}) },
-            &[("machines.reconnecting", "machines.reconnecting"), ("machines.folded", "machines.folded")][..],
+            &[
+                ("machines.reconnecting", "machines.reconnecting"),
+                ("machines.folded", "machines.folded"),
+                ("spaces.open", "spaces.open"),
+            ][..],
         ),
         (
             "tabs",

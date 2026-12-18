@@ -1,9 +1,10 @@
 // Workspace spaces adapted from Herdr's shipped spaces mod. Worktrees sit under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
-// its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
-// switch, right-click for its menu, drag to reorder.
+// its first terminal is in now, only where unusual: branch, ahead/behind. Its chevron opens it
+// to list its tabs with each one's agent/browser state. Click to switch, right-click for its menu,
+// drag to reorder.
 
-import { div, svg } from "gpui-kit";
+import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 
@@ -89,6 +90,68 @@ const colorFill = (t, color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.t
 // selector, modifier or joiner can signal that we matched only part of a glyph.
 const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
 
+function alpha(color, aa) {
+  if (typeof color !== "string" || !color.startsWith("#")) return color;
+  const raw = color.length === 9 ? color.slice(0, 7) : color;
+  return raw.length === 7 ? raw + aa : color;
+}
+
+const isClankie = (w) => Boolean(w?.id?.startsWith("clankie-"));
+
+// Clankie spaces carry id "clankie-<project>"; when unnamed and auto-named from
+// a worker worktree ("wt-nora-89605b"), show the clean project name instead.
+export function spaceLabel(w) {
+  const name = w?.name ?? "";
+  if (isClankie(w) && !w.named) {
+    const project = w.id.slice("clankie-".length);
+    if (project && (!name || /^wt-[a-z0-9-]+$/i.test(name) || name === w.id)) return project;
+  }
+  return name;
+}
+
+function clankieMark(fill, { active = false, compact = false } = {}) {
+  const ring = compact ? 14 : 13;
+  return h_flex()
+    .size(ring)
+    .flex_none()
+    .rounded_full()
+    .border(1.5)
+    .border_color(fill)
+    .when(active, (el) => el.bg(alpha(fill, "2b")))
+    .items_center()
+    .justify_center()
+    .child(div().size(5).rounded_full().bg(fill));
+}
+
+// Concise single-line tooltip for hover in both expanded and collapsed rail modes.
+export function spaceTooltip(w, i, g, platform) {
+  const label = spaceLabel(w) || w?.id || "Space";
+  const parts = [isClankie(w) ? `${label} (Clankie)` : label];
+  if (g) {
+    const repo = g.name && g.name.toLowerCase() !== label.toLowerCase() ? g.name : "";
+    const branch = g.branch && g.branch !== "main" && g.branch !== "master" && g.branch.toLowerCase() !== label.toLowerCase() ? g.branch : "";
+    const gitPart = [repo, branch].filter(Boolean).join(" / ");
+    if (gitPart) parts.push(gitPart);
+  } else if (w?.folder && w.name !== "~") {
+    const tail = w.folder.replace(/\/+$/, "").split("/").slice(-2).join("/");
+    if (tail && tail !== label) parts.push(tail);
+  }
+  const tabs = (w?.tabs ?? []).filter((tab) => !tab.settled);
+  if (tabs.length) {
+    parts.push(`${tabs.length} ${tabs.length === 1 ? "tab" : "tabs"}`);
+    const counts = { blocked: 0, working: 0, done: 0 };
+    for (const tab of tabs) if (tab.status in counts) counts[tab.status]++;
+    const status = [
+      counts.blocked ? `${counts.blocked} needs you` : "",
+      counts.working ? `${counts.working} working` : "",
+      counts.done ? `${counts.done} done` : "",
+    ].filter(Boolean);
+    if (status.length) parts.push(status.join(", "));
+  }
+  if (i >= 0 && i < 9) parts.push(platform === "macos" ? `⌃${i + 1}` : `Ctrl+${i + 1}`);
+  return parts.join(" · ");
+}
+
 // A space speaks up only when something in it needs you.
 function glyph(status) {
   return status === "blocked" || status === "done" ? "●" : "·";
@@ -98,14 +161,74 @@ function tone(t, status) {
   return t[status] ?? t.unknown;
 }
 
+// An open space's tab (or a collapsed space needing attention): working spins,
+// idle is a ring, done and blocked a dot.
+function statusMark(t, status) {
+  if (status === "working") return svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900);
+  if (status === "idle") return div().size(7).mx(2).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
+  return div().size(7).mx(2).flex_none().rounded(4).bg(tone(t, status));
+}
+
+// Index panes once per render: lead pane per tab (agent > focused > first) and
+// tabs with a native-browser handoff waiting on the user.
+function tabPanesMap(ps) {
+  const leadByTab = new Map();
+  const handoffTabs = new Set();
+  for (const p of ps) {
+    if (p?.mod === "native-browser" && p.handoff?.message) handoffTabs.add(p.tab);
+    const current = leadByTab.get(p.tab);
+    if (!current || (!current.program?.agent && (p.program?.agent || (!current.focused && p.focused)))) {
+      leadByTab.set(p.tab, p);
+    }
+  }
+  return { leadByTab, handoffTabs };
+}
+
+function browserLabel(p) {
+  const title = (p?.title ?? "").trim();
+  if (title && title !== "native-browser" && title !== "Browser") return title;
+  if (p?.url) {
+    try {
+      const u = new URL(p.url);
+      if (u.host) return u.host.replace(/^www\./, "");
+    } catch {}
+  }
+  return "Browser";
+}
+
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+
+export function tabName(tab, p) {
+  const prog = p?.program?.name;
+  const base = tab.named ? tab.name : prog ?? (p?.mod === "native-browser" ? browserLabel(p) : "Terminal");
+  if (!p?.program?.agent) return base;
+  const live = clean(p.title);
+  const path = /^[~/]|^[A-Za-z]:\\/.test((p.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== p.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== p.program.key;
+  return (tab.name === prog || !tab.named) && telling ? live : base;
+}
+
+function tabIcon(p, t) {
+  if (p?.mod === "native-browser") {
+    const path = p.icon || "mods/native-browser/browser.svg";
+    return p.icon_tint === false
+      ? image(path).w(14).h(14).flex_none()
+      : svg(path).size(13).flex_none().text_color(p.icon_color || t.muted);
+  }
+  const prog = p?.program;
+  if (!prog?.icon) return null;
+  return prog.tint ? svg(prog.icon).size(14).flex_none().text_color(t.foreground) : image(prog.icon).w(14).h(14).flex_none();
+}
+
 export async function coreMachines() {
   const result = await hc(["machine", "ls", "--json"]);
   return result.code === 0 ? (JSON.parse(result.stdout).machines ?? []).filter(m => !m.temporary) : null;
 }
 
 export class SpaceList {
-  constructor(cx, persist) {
+  constructor(cx, persist, scroll = null) {
     this.persist = persist;
+    this.scroll = scroll;
     this.git = {}; // location key -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // location key -> when it was last looked at
     this.unsure = new Set(); // locations git couldn't answer for (a machine away)
@@ -120,6 +243,13 @@ export class SpaceList {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    this.tabPressed = null;
+    this.tabOver = null;
+    this.paneOver = null;
+    this.dragScrollDir = 0;
+    this.dragScrollIndex = -1;
+    this.listCount = 0;
+    this.rowKeys = [];
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
     this.machinesLoaded = false;
@@ -129,11 +259,110 @@ export class SpaceList {
       for (const state of Object.values(this.reconnecting)) state.busy = false;
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
+    try { this.open = new Set(JSON.parse(localStorage.getItem("spaces.open") ?? "[]")); } catch { this.open = new Set(); }
     if (checking()) return;
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, cx => { if (window()?.visible) this.checkNew(cx); });
+    cx.timer.every(120, cx => { if (this.dragScrollDir) this.stepDragScroll(cx); });
+  }
+
+  isDragging() {
+    return Boolean(this.pressed || this.tabPressed || shared("pane.drag"));
+  }
+
+  clearDrag() {
+    this.pressed = null;
+    this.over = null;
+    this.tabPressed = null;
+    this.tabOver = null;
+    this.paneOver = null;
+    this.dragScrollDir = 0;
+    this.dragScrollIndex = -1;
+  }
+
+  sameMachine(fromId, target, sp = spaces()) {
+    const source = sp.find(s => s.id === fromId);
+    return Boolean(source && target && (source.machine ?? null) === (target.machine ?? null));
+  }
+
+  finishSpaceDrag(target, cx, sp = spaces()) {
+    const from = this.pressed;
+    const over = this.over;
+    this.clearDrag();
+    if (from === null) return false;
+    const dest = target && from !== target.id && this.sameMachine(from, target, sp)
+      ? target.id
+      : (over && over !== from ? over : null);
+    if (dest) {
+      const index = sp.findIndex(s => s.id === dest);
+      if (index !== -1) run("space.move", { id: from, index: index + 1 });
+    } else if (target && from === target.id) {
+      run("space.select", { id: target.id });
+    }
+    cx?.notify?.();
+    return true;
+  }
+
+  dragRowIndex() {
+    let key = null;
+    if (this.tabOver?.kind === "tab") key = `tab:${this.tabOver.id}`;
+    else if (this.tabOver?.kind === "space") key = `space:${this.tabOver.id}`;
+    else if (this.over) key = `space:${this.over}`;
+    else if (this.paneOver) key = this.paneOver;
+    else if (this.tabPressed) key = `tab:${this.tabPressed.id}`;
+    else if (this.pressed) key = `space:${this.pressed}`;
+    const found = key ? (this.rowKeys ?? []).find((n) => n.key === key) : null;
+    return found ? found.rowIndex : -1;
+  }
+
+  updateDragScroll(e, cx) {
+    if (!this.isDragging()) {
+      this.dragScrollDir = 0;
+      this.dragScrollIndex = -1;
+      return;
+    }
+    const y = e?.local_position?.y;
+    const h = e?.bounds?.height;
+    const header = 30;
+    const edge = 40;
+    let dir = 0;
+    if (typeof y === "number" && typeof h === "number" && h > header) {
+      if (y >= h - edge) dir = 1;
+      else if (y <= header + edge) dir = -1;
+    }
+    if (dir === 0) {
+      this.dragScrollDir = 0;
+      this.dragScrollIndex = -1;
+      return;
+    }
+    const rowIdx = this.dragRowIndex();
+    if (dir !== this.dragScrollDir) {
+      this.dragScrollDir = dir;
+      this.dragScrollIndex = rowIdx;
+      this.stepDragScroll(cx);
+      return;
+    }
+    if (rowIdx >= 0) {
+      if (dir > 0 && rowIdx > this.dragScrollIndex) this.dragScrollIndex = rowIdx;
+      if (dir < 0 && (this.dragScrollIndex < 0 || rowIdx < this.dragScrollIndex)) this.dragScrollIndex = rowIdx;
+    }
+  }
+
+  stepDragScroll(cx) {
+    if (!this.isDragging() || !this.dragScrollDir || !(this.listCount > 0) || !this.scroll) {
+      this.dragScrollDir = 0;
+      this.dragScrollIndex = -1;
+      return;
+    }
+    const current = this.dragScrollIndex >= 0 ? this.dragScrollIndex : (this.activeAt >= 0 ? this.activeAt : 0);
+    const next = Math.max(0, Math.min(this.listCount - 1, current + this.dragScrollDir));
+    if (next !== this.dragScrollIndex) {
+      this.dragScrollIndex = next;
+      this.scroll.scroll_to_item(next);
+      cx.notify();
+    }
   }
 
   save(key, value) {
@@ -359,8 +588,8 @@ export class SpaceList {
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered(sp, ms) {
-    const { locations } = spaceLocations(sp, panes());
+  ordered(sp, ms, ps = panes()) {
+    const { locations } = spaceLocations(sp, ps);
     const now = Date.now();
     const list = sp.map((w, i) => {
       const key = locations[i].key;
@@ -409,14 +638,36 @@ export class SpaceList {
 
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed, sp, ms, colors) {
-    const rows = this.ordered(sp, ms);
+    const ps = panes();
+    const { leadByTab, handoffTabs } = tabPanesMap(ps);
+    const rows = this.ordered(sp, ms, ps);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
-    const draw = r => {
-      const fill = markFill(t, colors[r.w.id]);
-      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp);
+    const rowKeys = [];
+    const drawAll = (list, offset) => {
+      const out = [];
+      let at = -1;
+      for (const r of list) {
+        if (r.w.active && at < 0) at = out.length;
+        const fill = markFill(t, colors[r.w.id]);
+        rowKeys.push({ key: `space:${r.w.id}`, rowIndex: offset + out.length });
+        if (collapsed) {
+          out.push(this.compact(r, t, fill, fromIndex, sp, handoffTabs));
+        } else {
+          out.push(this.row(r, t, fill, fromIndex, sp, handoffTabs));
+          if (this.open.has(r.w.id)) {
+            const visibleTabs = (r.w.tabs ?? []).filter((tab) => !tab.settled);
+            const tabEls = this.tabRows(r.w, t, fill, leadByTab, handoffTabs, sp);
+            visibleTabs.forEach((tab, ti) => {
+              rowKeys.push({ key: `tab:${tab.id}`, rowIndex: offset + out.length + ti });
+            });
+            out.push(...tabEls);
+          }
+        }
+      }
+      return [out, at];
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
-    // children, and machine headers, login notes and loading rows count too.
+    // children, and machine headers, login notes, expanded tab rows and loading rows count too.
     this.activeAt = -1;
     let before = 0;
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
@@ -427,12 +678,19 @@ export class SpaceList {
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
-      if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
+      if (loading(null) && !rows.length) {
+        this.rowKeys = rowKeys;
+        this.listCount = 1;
+        return [loadingRow(null)];
+      }
+      const [drawn, at] = drawAll(rows, 0);
+      this.activeAt = at;
+      this.rowKeys = rowKeys;
+      this.listCount = drawn.length;
+      return drawn;
     }
     const machineNames = [null, ...remote];
-    return machineNames.flatMap((m) => {
+    const result = machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
@@ -486,12 +744,15 @@ export class SpaceList {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
+      const [drawn, first] = folded ? [[], -1] : drawAll(mine, before + 1 + guidance.length);
+      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? drawn : [loading(m) ? loadingRow(m) : cell(empty)])];
       if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
       before += items.length;
       return items;
     });
+    this.rowKeys = rowKeys;
+    this.listCount = result.length;
+    return result;
   }
 
   // Only what's unusual, after the name: "herdr \u00b7 spike \u21912 \u21931". The repo or
@@ -523,10 +784,17 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp) {
+  row({ w, i, g, tree }, t, fill, fromIndex, sp, handoffTabs = new Set()) {
     const on = w.active;
-    const emoji = EMOJI.exec(w.name)?.[0];
+    const open = this.open.has(w.id);
+    const label = spaceLabel(w);
+    const emoji = EMOJI.exec(label)?.[0];
     const letters = lettersOn();
+    const visibleTabs = (w.tabs ?? []).filter((tab) => !tab.settled);
+    const alertStatus = visibleTabs.some((tab) => handoffTabs.has(tab.id)) ? "blocked" : w.status;
+    const paneDrag = shared("pane.drag");
+    const paneSpaceTarget = Boolean(paneDrag && (paneDrag.machine ?? null) === (w.machine ?? null));
+    const tabSpaceTarget = Boolean(this.tabPressed) && this.tabOver?.kind === "space" && this.tabOver.id === w.id && this.tabPressed.space !== w.id;
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -535,37 +803,69 @@ export class SpaceList {
       .flex_none()
       .justify_center()
       .rounded(7)
-      .when(on, (el) => el.bg(t.selected))
-      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .tooltip(spaceTooltip(w, i, g, window()?.platform))
+      .border_1()
+      .border_color(tabSpaceTarget ? t.accent : "#00000000")
+      .when(tabSpaceTarget, (el) => el.bg(alpha(t.accent, "20")))
+      .when(!tabSpaceTarget && on, (el) => el.bg(t.selected))
+      .when(!tabSpaceTarget && !on, (el) => el.hover((s) => paneSpaceTarget ? s.bg(t.hover).border_color(t.accent) : s.bg(t.hover)))
+      .when(!tabSpaceTarget && on && paneSpaceTarget, (el) => el.hover((s) => s.border_color(t.accent)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
           .when(fromIndex < i, line => line.bottom(0))
           .when(fromIndex > i, line => line.top(0)),
       ))
-      .on_mouse_down("left", () => {
+      .on_mouse_down("left", (_e, cx) => {
         this.pressed = w.id;
         this.over = w.id;
+        cx?.notify?.();
       })
       .on_mouse_move((_e, cx) => {
+        if (shared("pane.drag")) this.paneOver = `space:${w.id}`;
+        if (this.tabPressed) {
+          const source = sp.find(s => s.id === this.tabPressed.space);
+          const over = source && (source.machine ?? null) === (w.machine ?? null) && this.tabPressed.space !== w.id
+            ? { kind: "space", id: w.id }
+            : null;
+          if (this.tabOver?.kind !== over?.kind || this.tabOver?.id !== over?.id) {
+            this.tabOver = over;
+            cx.notify();
+          }
+          return;
+        }
         if (this.pressed === null) return;
-        const source = sp.find(s => s.id === this.pressed);
-        const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
+        const over = this.sameMachine(this.pressed, w, sp) ? w.id : null;
         if (this.over !== over) {
           this.over = over;
           cx.notify();
         }
       })
       .on_mouse_up("left", (_e, cx) => {
-        const from = this.pressed;
-        const over = this.over;
-        this.pressed = null;
-        this.over = null;
-        if (from !== null && over === w.id && from !== w.id) {
-          const index = spaces().findIndex(s => s.id === w.id);
-          if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) run("space.select", { id: w.id });
-        cx.notify();
+        const pDrag = shared("pane.drag");
+        if (pDrag && (pDrag.machine ?? null) === (w.machine ?? null)) {
+          cx?.stop_propagation?.();
+          setShared("pane.drag", null);
+          this.clearDrag();
+          run("pane.move", { pane: pDrag.pane, tab: "new", space: w.id });
+          cx?.notify?.();
+          return;
+        }
+        if (this.tabPressed) {
+          cx?.stop_propagation?.();
+          const from = this.tabPressed;
+          const currentSpaces = spaces();
+          this.clearDrag();
+          if (from.space !== w.id && this.sameMachine(from.space, w, currentSpaces)) {
+            run("tab.move", { id: from.id, space: w.id });
+          }
+          cx?.notify?.();
+          return;
+        }
+        if (this.pressed !== null) {
+          cx?.stop_propagation?.();
+          this.finishSpaceDrag(w, cx, spaces());
+        }
       })
       .on_mouse_down("right", () => this.menu(w))
       .child(
@@ -573,16 +873,141 @@ export class SpaceList {
           .gap(9)
           .items_center()
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
+          .when(!tree && letters, el => el.child(letterMark(label, fill, 18, 10.5)))
           .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
-            .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
+            .child(emoji ? div().text_size(13).child(emoji)
+              : isClankie(w) ? clankieMark(fill, { active: on })
+              : div().size(9).rounded(3).bg(fill))))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? label.slice(emoji.length).trimStart() : label))
+          .child(g ? this.gitTail(g, tree, label, t) : div().flex_1())
+          .when(!open && (alertStatus === "blocked" || alertStatus === "done"), (el) => el.child(statusMark(t, alertStatus)))
+          .when(visibleTabs.length > 0, (el) => el.child(div()
+            .id(`space-open-${w.id}`)
+            .flex_none()
+            .p(2)
+            .rounded(4)
+            .text_color(t.dim)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", (_e, cx) => {
+              cx.stop_propagation();
+              open ? this.open.delete(w.id) : this.open.add(w.id);
+              this.save("spaces.open", [...this.open]);
+              cx.notify();
+            })
+            .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11)))),
       );
   }
 
-  compact({ w }, t, fill) {
-    const emoji = EMOJI.exec(w.name)?.[0];
+  tabRows(w, t, fill, leadByTab, handoffTabs = new Set(), sp = spaces()) {
+    if (!this.open.has(w.id)) return [];
+    const allTabs = w.tabs ?? [];
+    const drag = this.tabPressed;
+    const fromIdx = drag && drag.space === w.id ? allTabs.findIndex((x) => x.id === drag.id) : -1;
+    return allTabs.filter((tab) => !tab.settled).map((tab) => {
+      const p = leadByTab.get(tab.id);
+      const icon = tabIcon(p, t);
+      const on = w.active && tab.active;
+      const paneDrag = shared("pane.drag");
+      const paneTabTarget = Boolean(paneDrag && (paneDrag.machine ?? null) === (w.machine ?? null) && paneDrag.tab !== tab.id);
+      const myIdx = allTabs.findIndex((x) => x.id === tab.id);
+      const isDragged = drag?.id === tab.id && !(this.tabOver?.kind === "tab" && this.tabOver.id === tab.id);
+      const isDropTarget = Boolean(drag) && this.tabOver?.kind === "tab" && this.tabOver.id === tab.id && drag.id !== tab.id;
+      const dropBelow = drag?.space === w.id && fromIdx >= 0 && fromIdx < myIdx;
+      const tabStatus = handoffTabs.has(tab.id) ? "blocked" : tab.status;
+      return h_flex()
+        .id(`space-tab-${tab.id}`)
+        .relative()
+        .h(26)
+        .flex_none()
+        .pl(30)
+        .pr(8)
+        .gap(7)
+        .items_center()
+        .rounded(7)
+        .text_size(12.5)
+        .border_1()
+        .border_color(on ? t.input : "#00000000")
+        .when(on, (el) => el.bg(t.selected).child(div().absolute().left(2).w(2).h(12).rounded_full().bg(fill)))
+        .when(!on, (el) => el.hover((s) => paneTabTarget ? s.bg(t.hover).border_color(t.accent) : s.bg(t.hover)))
+        .when(on && paneTabTarget, (el) => el.hover((s) => s.border_color(t.accent)))
+        .when(isDragged, (el) => el.opacity(0.5))
+        .when(isDropTarget, (el) => el.child(
+          div().absolute().left(24).right(6).h(2).bg(t.accent)
+            .when(dropBelow, (line) => line.bottom(0))
+            .when(!dropBelow, (line) => line.top(0)),
+        ))
+        .on_mouse_down("left", (_e, cx) => {
+          cx.stop_propagation();
+          this.tabPressed = { id: tab.id, space: w.id };
+          this.tabOver = { kind: "tab", id: tab.id, space: w.id };
+        })
+        .on_mouse_move((_e, cx) => {
+          if (shared("pane.drag")) this.paneOver = `tab:${tab.id}`;
+          if (this.pressed !== null) {
+            const over = this.sameMachine(this.pressed, w, sp) ? w.id : null;
+            if (this.over !== over) {
+              this.over = over;
+              cx.notify();
+            }
+            return;
+          }
+          if (!this.tabPressed) return;
+          const source = sp.find((s) => s.id === this.tabPressed.space);
+          const over = source && (source.machine ?? null) === (w.machine ?? null)
+            ? { kind: "tab", id: tab.id, space: w.id }
+            : null;
+          if (this.tabOver?.kind !== over?.kind || this.tabOver?.id !== over?.id) {
+            this.tabOver = over;
+            cx.notify();
+          }
+        })
+        .on_mouse_up("left", (_e, cx) => {
+          cx.stop_propagation();
+          const pDrag = shared("pane.drag");
+          if (pDrag && (pDrag.machine ?? null) === (w.machine ?? null) && pDrag.tab !== tab.id) {
+            setShared("pane.drag", null);
+            this.clearDrag();
+            run("pane.move", { pane: pDrag.pane, tab: tab.id });
+            cx.notify();
+            return;
+          }
+          if (this.pressed !== null) {
+            this.finishSpaceDrag(w, cx, spaces());
+            return;
+          }
+          const from = this.tabPressed;
+          this.clearDrag();
+          if (!from) return;
+          if (from.id === tab.id) {
+            run("tab.select", { id: tab.id });
+          } else {
+            const currentSpaces = spaces();
+            if (this.sameMachine(from.space, w, currentSpaces)) {
+              const current = currentSpaces.find((s) => s.id === w.id);
+              const index = (current?.tabs ?? []).findIndex((x) => x.id === tab.id);
+              if (index !== -1) {
+                if (from.space === w.id) run("tab.move", { id: from.id, index: index + 1 });
+                else run("tab.move", { id: from.id, space: w.id, index: index + 1 });
+              }
+            }
+          }
+          cx.notify();
+        })
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: tab.id, space: w.id } } });
+        })
+        .when(Boolean(icon), (el) => el.child(icon))
+        .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).when(on, (el) => el.font_weight(500)).child(tabName(tab, p)))
+        .when(Boolean(tabStatus), (el) => el.child(statusMark(t, tabStatus)));
+    });
+  }
+
+  compact({ w, i, g, tree }, t, fill, fromIndex = -1, sp = spaces(), handoffTabs = new Set()) {
+    const label = spaceLabel(w);
+    const emoji = EMOJI.exec(label)?.[0];
+    const visibleTabs = (w.tabs ?? []).filter((tab) => !tab.settled);
+    const alertStatus = visibleTabs.some((tab) => handoffTabs.has(tab.id)) ? "blocked" : w.status;
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -593,14 +1018,48 @@ export class SpaceList {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => run("space.select", { id: w.id }))
+      .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
+      .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
+        div().absolute().left(2).right(2).h(2).bg(t.accent)
+          .when(fromIndex < i, line => line.bottom(0))
+          .when(fromIndex > i, line => line.top(0)),
+      ))
+      .on_mouse_down("left", (_e, cx) => {
+        this.pressed = w.id;
+        this.over = w.id;
+        cx?.notify?.();
+      })
+      .on_mouse_move((_e, cx) => {
+        if (this.pressed === null) return;
+        const over = this.sameMachine(this.pressed, w, sp) ? w.id : null;
+        if (this.over !== over) {
+          this.over = over;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        const pDrag = shared("pane.drag");
+        if (pDrag && (pDrag.machine ?? null) === (w.machine ?? null)) {
+          cx?.stop_propagation?.();
+          setShared("pane.drag", null);
+          this.clearDrag();
+          run("pane.move", { pane: pDrag.pane, tab: "new", space: w.id });
+          cx?.notify?.();
+          return;
+        }
+        if (this.pressed !== null) {
+          cx?.stop_propagation?.();
+          this.finishSpaceDrag(w, cx, spaces());
+        }
+      })
       .on_mouse_down("right", () => this.menu(w))
-      .tooltip(w.name)
+      .tooltip(spaceTooltip(w, i, g, window()?.platform))
       // The same mark as the open list (the color dot a size up), so a folded space is still recognised.
-      .child(lettersOn() ? letterMark(w.name, fill, 18, 10.5)
+      .child(lettersOn() ? letterMark(label, fill, 18, 10.5)
         : emoji ? div().text_size(14).child(emoji)
+        : isClankie(w) ? clankieMark(fill, { active: w.active, compact: true })
         : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75))
-      .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
+      .child(div().absolute().right(2).text_size(10).text_color(tone(t, alertStatus)).child(glyph(alertStatus))));
   }
 
   rows(t, collapsed, sp) {

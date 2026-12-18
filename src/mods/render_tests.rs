@@ -639,6 +639,7 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
     let staged = Staged::new();
     for (props, expected) in [
         (json!({"part":"spaces"}), "Spaces"),
+        (json!({"part":"spaces"}), "space-open-s1"),
         (json!({"part":"agents"}), "Agents"),
         (json!({"part":"top"}), "Search"),
         (json!({"part":"foot"}), "This computer"),
@@ -650,6 +651,48 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
         let tree = describe_with_values(cx, &staged, "mods/sheet-side", values, None).unwrap();
         assert!(tree.contains(expected), "{tree}");
     }
+}
+
+#[gpui::test]
+fn herdr_sidebar_expands_space_tabs_and_surfaces_browser_handoffs(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+
+    let mut values = fixture(true, json!({"part":"spaces"}), updates("current", "current"));
+    values.insert("checking".into(), json!(true));
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "mods/sheet-side",
+        values,
+        Some("this.spaces.open = new Set(['s1']);"),
+    )
+    .unwrap();
+    assert!(tree.contains("space-open-s1"), "{tree}");
+    assert!(tree.contains("space-tab-tab1"), "{tree}");
+    assert!(tree.contains("Build"), "{tree}");
+
+    let mut agent_values = fixture(true, json!({"part":"agents"}), updates("current", "current"));
+    agent_values.insert("checking".into(), json!(true));
+    agent_values.get_mut("panes").unwrap().as_array_mut().unwrap().push(json!({
+        "pane": "pb1",
+        "tab": "tab1",
+        "space": "s1",
+        "space_name": "Local",
+        "mod": "native-browser",
+        "title": "Linear",
+        "url": "https://linear.app/team",
+        "icon": "mods/native-browser/sites/linear.svg",
+        "icon_tint": true,
+        "icon_color": "#5E6AD2",
+        "handoff": {"message": "Sign in", "requested_at": "2026-12-18T00:00:00Z"},
+        "focused": false,
+        "zoomed": false
+    }));
+    let agents_tree = describe_with_values(cx, &staged, "mods/sheet-side", agent_values, None).unwrap();
+    assert!(agents_tree.contains("Needs you"), "{agents_tree}");
+    assert!(agents_tree.contains("bh-pb1"), "{agents_tree}");
+    assert!(agents_tree.contains("Sign in"), "{agents_tree}");
 }
 
 /// A mod's localStorage write lands on the executor; one that lands after the
