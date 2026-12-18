@@ -485,6 +485,24 @@ pub struct Hint {
     /// `pane.go` can give it the keyboard.
     #[serde(default)]
     pub focusable: bool,
+    /// When non-empty, only instances whose `props.part` is listed can take keyboard focus.
+    #[serde(default)]
+    pub focusable_parts: Vec<String>,
+}
+
+impl Hint {
+    pub fn is_focusable(&self, props: &Value) -> bool {
+        if !self.focusable {
+            return false;
+        }
+        if self.focusable_parts.is_empty() {
+            return true;
+        }
+        props
+            .get("part")
+            .and_then(Value::as_str)
+            .is_some_and(|part| self.focusable_parts.iter().any(|p| p == part))
+    }
 }
 
 fn parse_link_rules(source: &std::io::Result<String>, link_manifest: bool) -> Result<Vec<links::Rule>, String> {
@@ -2293,9 +2311,19 @@ mod tests {
     #[test]
     fn keyboard_focus_is_opt_in_and_commands_only_reach_the_shown_copy() {
         for metadata in [json!({}), json!({"focusable": false})] {
-            assert!(!serde_json::from_value::<Hint>(metadata).unwrap().focusable);
+            let hint = serde_json::from_value::<Hint>(metadata).unwrap();
+            assert!(!hint.focusable);
+            assert!(!hint.is_focusable(&Value::Null));
         }
-        assert!(serde_json::from_value::<Hint>(json!({"focusable": true})).unwrap().focusable);
+        let all = serde_json::from_value::<Hint>(json!({"focusable": true})).unwrap();
+        assert!(all.focusable);
+        assert!(all.is_focusable(&Value::Null));
+        let scoped = serde_json::from_value::<Hint>(json!({"focusable": true, "focusable_parts": ["spaces", "agents"]})).unwrap();
+        assert!(scoped.is_focusable(&json!({"part": "spaces"})));
+        assert!(scoped.is_focusable(&json!({"part": "agents"})));
+        assert!(!scoped.is_focusable(&json!({"part": "top"})));
+        assert!(!scoped.is_focusable(&json!({"part": "foot"})));
+        assert!(!scoped.is_focusable(&Value::Null));
 
         let (first_tx, first) = async_channel::unbounded();
         let (second_tx, second) = async_channel::unbounded();

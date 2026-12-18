@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, panes, props, run, spaces, theme, updates, window } from "herdr";
+import { agents, checking, focused, keys, layout, nextCommand, openOverlay, panes, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, browserHandoffs, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
@@ -16,8 +16,29 @@ export default class SheetSide extends View {
       this.scroll = ScrollHandle.new();
       this.spaces = new SpaceList(cx, persist, this.scroll);
     } else if (this.part === "agents") {
+      this.scroll = ScrollHandle.new();
       this.agents = new AgentList(cx, persist);
     }
+    if (this.part === "spaces" || this.part === "agents") {
+      this.focus = cx?.focus_handle?.() ?? null;
+      if (this.focus && typeof nextCommand === "function" && cx?.spawn) {
+        cx.spawn(async (cx) => {
+          for (;;) {
+            const cmd = await nextCommand();
+            if (cmd === "focus") {
+              this.focus.focus();
+              const target = this.part === "spaces" ? this.spaces : this.agents;
+              target?.focusInitial(this.scroll);
+              cx.notify();
+            }
+          }
+        });
+      }
+    }
+  }
+
+  hasFocus() {
+    return typeof focused === "function" && focused()?.block === this.part;
   }
 
   button(t, id, glyph, label, action) {
@@ -64,9 +85,10 @@ export default class SheetSide extends View {
       .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
   }
 
-  heading(t, title) {
+  heading(t, title, active = false) {
     return h_flex().h(30).flex_none().px(8).items_center().justify_between()
-      .text_size(11.5).font_medium().text_color(t.dim).child(title);
+      .text_size(11.5).font_medium().when(active, el => el.font_semibold())
+      .text_color(active ? t.accent : t.dim).child(title);
   }
 
   footer(t, narrow) {
@@ -103,7 +125,8 @@ export default class SheetSide extends View {
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
-    const spaceRows = this.spaces.rows(t, narrow, allSpaces);
+    const hasFocus = this.hasFocus();
+    const spaceRows = this.spaces.rows(t, narrow, allSpaces, hasFocus);
     const active = allSpaces.find(s => s.active)?.id;
     if (!this.spaces.isDragging() && (active !== this.revealed || this.spaces.activeAt !== this.revealedAt || this.narrow !== narrow)) {
       this.revealed = active;
@@ -111,7 +134,9 @@ export default class SheetSide extends View {
       this.narrow = narrow;
       this.revealSpace();
     }
-    return v_flex().id("sheet-spaces-root").size_full().min_h(0).text_size(13)
+    return v_flex().id("sheet-spaces-root").relative().size_full().min_h(0).text_size(13)
+      .when(Boolean(this.focus), el => el.track_focus(this.focus))
+      .on_key_down((e, cx) => this.spaces.handleKey(e, cx, this.scroll))
       .on_window_mouse_move((e, cx) => {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
       })
@@ -122,8 +147,9 @@ export default class SheetSide extends View {
           this.spaces.dragScrollIndex = -1;
         }
       })
+      .when(hasFocus, el => el.child(div().absolute().left(0).top(0).bottom(0).w(2).bg(t.accent)))
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, width))))
-      .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
+      .child(this.heading(t, narrow ? "" : "Spaces", hasFocus).mt(1).mx(narrow ? 0 : 8)
         .when(narrow, el => el.justify_center().px(0))
         .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"))))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
@@ -149,16 +175,20 @@ export default class SheetSide extends View {
     const allPanes = panes();
     const handoffs = browserHandoffs(allPanes);
     const handoffCount = handoffs.length;
+    const hasFocus = this.hasFocus();
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
       () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
-    return v_flex().size_full().min_h(0).text_size(13)
-      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t, handoffCount)).mx(8).mt(6).child(sort)))
+    return v_flex().id("sheet-agents-root").relative().size_full().min_h(0).text_size(13)
+      .when(Boolean(this.focus), el => el.track_focus(this.focus))
+      .on_key_down((e, cx) => this.agents.handleKey(e, cx, this.scroll))
+      .when(hasFocus, el => el.child(div().absolute().left(0).top(0).bottom(0).w(2).bg(t.accent)))
+      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t, handoffCount), hasFocus).mx(8).mt(6).child(sort)))
       .when(!narrow && agents().length === 0 && handoffCount === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
-        .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow, allPanes, handoffs)))
+        .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll).children(this.agents.rows(t, narrow, allPanes, handoffs, hasFocus)))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));

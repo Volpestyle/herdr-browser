@@ -4893,12 +4893,15 @@ impl AppWindow {
             && self.chrome.find("sidebar").is_some_and(|s| {
                 s.hidden
                     && s.walk().into_iter().any(|n| {
-                        matches!(n.content(), Some(Content::Mod { name, .. }) if self.folders.get(name).is_some_and(|f| f.hint.focusable))
+                        matches!(n.content(), Some(Content::Mod { name, props }) if self.folders.get(name).is_some_and(|f| f.hint.is_focusable(props)))
                     })
             })
         {
             if let Some(sidebar) = self.chrome.find_mut("sidebar") {
                 sidebar.hidden = false;
+            }
+            if let Some(margin) = self.chrome.find_mut("sheet-left-margin") {
+                margin.hidden = true;
             }
             self.sync(window, cx);
             blocks = self
@@ -4941,9 +4944,12 @@ impl AppWindow {
                 || self.model.active_tab().is_some_and(|t| t.shown().visible_blocks().iter().any(|n| n.id == id)))
     }
 
-    /// Its mod.json says `"focusable": true` (`go` asks only of visible blocks).
+    /// Its mod.json says `"focusable": true` (and matches `focusable_parts` if set).
     fn focusable(&self, id: &str) -> bool {
-        self.copies.get(id).and_then(|c| self.view_mod(&c.inst.name)).is_some_and(|f| f.hint.focusable)
+        self.copies
+            .get(id)
+            .and_then(|c| self.view_mod(&c.inst.name).map(|f| f.hint.is_focusable(&c.inst.props)))
+            .unwrap_or(false)
     }
 
     /// Moves the divider nearest a pane along `dir`'s axis, as a mouse drag would.

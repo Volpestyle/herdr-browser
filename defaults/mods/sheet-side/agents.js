@@ -7,6 +7,12 @@ const urgency = status => rank[status] ?? 0;
 const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
 
+function alpha(color, aa) {
+  if (typeof color !== "string" || !color.startsWith("#")) return color;
+  const base = color.length === 9 ? color.slice(0, 7) : color;
+  return base.length === 7 ? base + aa : color;
+}
+
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
@@ -119,6 +125,8 @@ export class AgentList {
     this.persist = persist;
     this.idleOpen = localStorage.getItem("idle.open") === "true";
     this.folded = new Set();
+    this.cursor = null;
+    this.nav = [];
     this.pendingPins = new Map();
     this.writingPins = new Set();
     this.restoringPins = new Set();
@@ -221,7 +229,136 @@ export class AgentList {
     if (this.persist) localStorage.setItem("agents.changed", JSON.stringify(this.changed));
   }
 
-  row(t, a, { label, detail }, members, now, byPriority, folded, forced, spaceName) {
+  initialCursor() {
+    const cur = typeof focused === "function" ? focused() : null;
+    if (cur?.pane && this.nav.some((n) => n.key === `bh:${cur.pane}`)) return `bh:${cur.pane}`;
+    if (cur?.agent && this.nav.some((n) => n.key === `ag:${cur.agent}`)) return `ag:${cur.agent}`;
+    return this.nav.find((n) => n.kind === "agent" || n.kind === "handoff")?.key ?? this.nav[0]?.key ?? null;
+  }
+
+  focusInitial(scroll) {
+    this.cursor = this.initialCursor();
+    const item = this.nav.find((n) => n.key === this.cursor);
+    if (item && scroll?.scroll_to_item) scroll.scroll_to_item(item.rowIndex);
+  }
+
+  selectCursor(key, cx, scroll) {
+    this.cursor = key;
+    const item = this.nav.find((n) => n.key === key);
+    if (item && scroll?.scroll_to_item) scroll.scroll_to_item(item.rowIndex);
+    cx.notify();
+  }
+
+  toggleGroup(item, cx) {
+    if (item.idle) {
+      this.idleOpen = !this.idleOpen;
+      if (this.persist) localStorage.setItem("idle.open", String(this.idleOpen));
+    } else if (this.folded.has(item.groupId)) {
+      this.folded.delete(item.groupId);
+    } else {
+      this.folded.add(item.groupId);
+    }
+    cx.notify();
+  }
+
+  handleKey(e, cx, scroll) {
+    const m = e.modifiers ?? {};
+    if (m.control || m.platform || m.alt) return;
+    const k = e.key;
+    if (k === "escape") {
+      cx.stop_propagation();
+      run("focus.cycle", { direction: "pane" });
+      return;
+    }
+    if (!this.nav.length) return;
+    let idx = this.nav.findIndex((n) => n.key === this.cursor);
+    if (idx < 0) {
+      const init = this.initialCursor();
+      idx = Math.max(0, this.nav.findIndex((n) => n.key === init));
+    }
+    const item = this.nav[idx];
+    const activate = () => {
+      if (item.kind === "agent") {
+        run("pane.focus", { pane: item.agent.pane });
+        run("focus.cycle", { direction: "pane" });
+      } else if (item.kind === "handoff") {
+        run("pane.focus", { pane: item.pane });
+        run("focus.cycle", { direction: "pane" });
+      } else if (item.kind === "sub") {
+        if (item.listed) {
+          run("pane.focus", { terminal: item.sub.address });
+          run("focus.cycle", { direction: "pane" });
+        } else {
+          run("terminal.peek", { terminal: item.sub.address });
+        }
+      }
+    };
+    const isGroupOpen = (group) => (group.idle ? this.idleOpen : !this.folded.has(group.groupId));
+    if (k === "j" || k === "down") {
+      cx.stop_propagation();
+      this.selectCursor(this.nav[Math.min(this.nav.length - 1, idx + 1)].key, cx, scroll);
+    } else if (k === "k" || k === "up") {
+      cx.stop_propagation();
+      this.selectCursor(this.nav[Math.max(0, idx - 1)].key, cx, scroll);
+    } else if (k === "g") {
+      cx.stop_propagation();
+      const target = m.shift ? this.nav[this.nav.length - 1] : this.nav[0];
+      this.selectCursor(target.key, cx, scroll);
+    } else if (k === "l" || k === "right") {
+      cx.stop_propagation();
+      if (item.kind === "group") {
+        if (!isGroupOpen(item)) {
+          this.toggleGroup(item, cx);
+        } else if (this.nav[idx + 1]?.groupId === item.groupId) {
+          this.selectCursor(this.nav[idx + 1].key, cx, scroll);
+        }
+      } else if (item.kind === "agent" && item.subs > 0) {
+        if (item.folded && !item.forced) {
+          saveHelperChoices({ ...helperChoices(), [item.agent.address]: false });
+          cx.notify();
+        } else if (this.nav[idx + 1]?.parent === item.agent.address) {
+          this.selectCursor(this.nav[idx + 1].key, cx, scroll);
+        }
+      } else {
+        activate();
+      }
+    } else if (k === "h" || k === "left") {
+      cx.stop_propagation();
+      if (item.kind === "sub" && item.parent) {
+        this.selectCursor(`ag:${item.parent}`, cx, scroll);
+      } else if (item.kind === "agent") {
+        if (item.subs > 0 && !item.folded && !item.forced) {
+          saveHelperChoices({ ...helperChoices(), [item.agent.address]: true });
+          cx.notify();
+        } else if (item.groupId && this.nav.some((n) => n.key === `grp:${item.groupId}`)) {
+          this.selectCursor(`grp:${item.groupId}`, cx, scroll);
+        }
+      } else if (item.kind === "handoff") {
+        if (item.groupId && this.nav.some((n) => n.key === `grp:${item.groupId}`)) {
+          this.selectCursor(`grp:${item.groupId}`, cx, scroll);
+        }
+      } else if (item.kind === "group" && isGroupOpen(item)) {
+        this.toggleGroup(item, cx);
+      }
+    } else if (k === " " || k === "space") {
+      cx.stop_propagation();
+      if (item.kind === "group") {
+        this.toggleGroup(item, cx);
+      } else if (item.kind === "agent" && item.subs > 0 && !item.forced) {
+        saveHelperChoices({ ...helperChoices(), [item.agent.address]: !item.folded });
+        cx.notify();
+      }
+    } else if (k === "enter") {
+      cx.stop_propagation();
+      if (item.kind === "group") this.toggleGroup(item, cx);
+      else activate();
+    } else if (k === "p" && item.kind === "agent") {
+      cx.stop_propagation();
+      this.togglePin(item.agent, cx);
+    }
+  }
+
+  row(t, a, { label, detail }, members, now, byPriority, folded, forced, spaceName, hasFocus = false) {
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -233,9 +370,12 @@ export class AgentList {
     const full = byPriority || a.pinned;
     const title = full ? spaceName || label : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
+    const cur = hasFocus && this.cursor === `ag:${a.address}`;
     return h_flex().id(`agent-${a.address}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
-      .when(a.focused, el => el.bg(t.selected))
-      .hover(s => s.bg(t.hover)).cursor_pointer()
+      .border_1().border_color(cur ? t.accent : "#00000000")
+      .when(cur, el => el.bg(alpha(t.accent, "1f")))
+      .when(!cur && a.focused, el => el.bg(t.selected))
+      .when(!cur, el => el.hover(s => s.bg(t.hover))).cursor_pointer()
       .tooltip([spaceName, detail, machine].filter(Boolean).join(" · "))
       .on_hover((over, cx) => {
         if (over) this.hovered = a.address;
@@ -269,10 +409,14 @@ export class AgentList {
       .child(mark(t, a.status, byPriority && !a.pinned));
   }
 
-  subRow(t, parent, { terminal: k, status, lines }, shown, listed, byPriority) {
+  subRow(t, parent, { terminal: k, status, lines }, shown, listed, byPriority, hasFocus = false) {
     const pic = appIcon(k.program, 14, t);
+    const cur = hasFocus && this.cursor === `sub:${k.address}`;
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
-      .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+      .border_1().border_color(cur ? t.accent : "#00000000")
+      .when(cur, el => el.bg(alpha(t.accent, "1f")))
+      .when(!cur && k.address === shown, el => el.bg(t.selected))
+      .when(!cur, el => el.hover(s => s.bg(t.hover))).cursor_pointer()
       .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
@@ -282,7 +426,7 @@ export class AgentList {
       .child(mark(t, status, byPriority));
   }
 
-  handoffRow(t, b, now, byPriority, rail, spaceById) {
+  handoffRow(t, b, now, byPriority, rail, spaceById, hasFocus = false) {
     const sp = spaceById.get(b.space);
     const spName = (sp ? spaceLabel(sp) : "") || b.space_name || "";
     const site = browserSite(b);
@@ -290,16 +434,23 @@ export class AgentList {
     const at = Date.parse(b.handoff.requested_at ?? "");
     const when = Number.isFinite(at) ? at : 0;
     const tip = [spName, b.handoff.caller_label || b.handoff.caller, site, msg].filter(Boolean).join(" · ");
+    const cur = hasFocus && this.cursor === `bh:${b.pane}`;
     if (rail) {
       return h_flex().flex_none().justify_center().child(h_flex().id(`bh-${b.pane}`).w(36).h(26).px(1).gap(3)
-        .rounded(6).flex_none().items_center().when(b.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+        .rounded(6).flex_none().items_center()
+        .border_1().border_color(cur ? t.accent : "#00000000")
+        .when(cur, el => el.bg(alpha(t.accent, "1f")))
+        .when(!cur && b.focused, el => el.bg(t.selected))
+        .when(!cur, el => el.hover(s => s.bg(t.hover)))
         .tooltip(tip).on_click(() => run("pane.focus", { pane: b.pane }))
         .child(h_flex().flex_1().min_w(0).justify_end().child(browserIcon(b, 14, t.muted)))
         .child(mark(t, "blocked", true)));
     }
     return h_flex().id(`bh-${b.pane}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
-      .when(b.focused, el => el.bg(t.selected))
-      .hover(s => s.bg(t.hover)).cursor_pointer()
+      .border_1().border_color(cur ? t.accent : "#00000000")
+      .when(cur, el => el.bg(alpha(t.accent, "1f")))
+      .when(!cur && b.focused, el => el.bg(t.selected))
+      .when(!cur, el => el.hover(s => s.bg(t.hover))).cursor_pointer()
       .tooltip(tip)
       .on_click(() => run("pane.focus", { pane: b.pane }))
       .child(browserIcon(b, 15, t.foreground))
@@ -310,7 +461,7 @@ export class AgentList {
       .child(mark(t, "blocked", byPriority));
   }
 
-  rows(t, rail, allPanes = panes(), handoffs = browserHandoffs(allPanes)) {
+  rows(t, rail, allPanes = panes(), handoffs = browserHandoffs(allPanes), hasFocus = false) {
     const all = terminals();
     if (this.persist) this.restorePins(all);
     const spaceList = spaces();
@@ -356,15 +507,31 @@ export class AgentList {
 
     const ordered = [...pinned, ...rest];
     setAgentOrder(ordered.map(({ agent }) => agent.address));
+    const nav = [];
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
-    if (rail) return [
-      ...handoffs.map(b => this.handoffRow(t, b, now, byPriority, true, spaceById)),
-      ...ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
-        .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-        .tooltip(`${spaceNameOf(a)} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
-        .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
-        .child(mark(t, a.status, true)))),
-    ];
+    if (rail) {
+      const out = [
+        ...handoffs.map((b, i) => {
+          nav.push({ key: `bh:${b.pane}`, kind: "handoff", pane: b.pane, rowIndex: i });
+          return this.handoffRow(t, b, now, byPriority, true, spaceById, hasFocus);
+        }),
+        ...ordered.map(({ agent: a }, i) => {
+          nav.push({ key: `ag:${a.address}`, kind: "agent", agent: a, subs: 0, rowIndex: handoffs.length + i });
+          const cur = hasFocus && this.cursor === `ag:${a.address}`;
+          return h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
+            .rounded(6).flex_none().items_center()
+            .border_1().border_color(cur ? t.accent : "#00000000")
+            .when(cur, el => el.bg(alpha(t.accent, "1f")))
+            .when(!cur && a.focused, el => el.bg(t.selected))
+            .when(!cur, el => el.hover(s => s.bg(t.hover)))
+            .tooltip(`${spaceNameOf(a)} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
+            .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
+            .child(mark(t, a.status, true)));
+        }),
+      ];
+      this.nav = nav;
+      return out;
+    }
 
     const titles = labelsFor(ordered.map(({ agent }) => agent), allPanes, spaceList, spaceNameOf);
     const shown = focused()?.agent;
@@ -401,17 +568,23 @@ export class AgentList {
         }
       }
     }
-    return groups.flatMap(({ id, label, members, state }) => {
+    const out = [];
+    const choices = helperChoices();
+    for (const { id, label, members, state } of groups) {
       const idle = state === "idle";
       const open = idle ? this.idleOpen : !this.folded.has(id);
-      const top = members.reduce((top, member) => {
+      const topStatus = members.reduce((top, member) => {
         const st = member.handoff ? "blocked" : member.agent.status;
         return urgency(st) > urgency(top) ? st : top;
       }, null);
+      const headCur = hasFocus && this.cursor === `grp:${id}`;
+      nav.push({ key: `grp:${id}`, kind: "group", groupId: id, idle, rowIndex: out.length });
       const header = h_flex().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_medium().truncate().child(label))
         .when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))))
-        .rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
+        .rounded(7).border_1().border_color(headCur ? t.accent : "#00000000")
+        .when(headCur, el => el.bg(alpha(t.accent, "1f")))
+        .when(!headCur, el => el.hover(s => s.bg(t.hover))).cursor_pointer()
         .on_click((_e, cx) => {
           if (idle) {
             this.idleOpen = !open;
@@ -421,19 +594,31 @@ export class AgentList {
           cx.notify();
         })
         .child(div().flex_1())
-        .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
+        .when(!open && !byPriority && topStatus && topStatus !== "idle", el => el.child(mark(t, topStatus, true)))
         .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
-      const choices = helperChoices();
-      return [header, ...(open ? members.flatMap(member => {
-        if (member.handoff) return [this.handoffRow(t, member.handoff, now, byPriority, false, spaceById)];
+      out.push(header);
+      if (!open) continue;
+      for (const member of members) {
+        if (member.handoff) {
+          nav.push({ key: `bh:${member.handoff.pane}`, kind: "handoff", pane: member.handoff.pane, groupId: id, rowIndex: out.length });
+          out.push(this.handoffRow(t, member.handoff, now, byPriority, false, spaceById, hasFocus));
+          continue;
+        }
         const a = member.agent;
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
-        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, spaceNameOf(a)),
-          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
-      }) : [])];
-    });
+        nav.push({ key: `ag:${a.address}`, kind: "agent", agent: a, groupId: id, subs: kids.length, folded, forced, rowIndex: out.length });
+        out.push(this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, spaceNameOf(a), hasFocus));
+        if (folded) continue;
+        for (const k of kids) {
+          nav.push({ key: `sub:${k.terminal.address}`, kind: "sub", sub: k.terminal, parent: a.address, groupId: id, listed: listed.has(k.terminal.address), rowIndex: out.length });
+          out.push(this.subRow(t, a.address, k, shown, listed, byPriority, hasFocus));
+        }
+      }
+    }
+    this.nav = nav;
+    return out;
   }
 }

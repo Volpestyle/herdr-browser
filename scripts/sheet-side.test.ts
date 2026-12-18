@@ -297,3 +297,104 @@ test("sheet-side agents list surfaces browser handoffs in priority and grouped m
   expect(rows[0].texts()).toContain("core");
   expect(rows[1].nodeId).toBe("bh-pb1");
 });
+
+test("sheet-side scopes focusability to spaces and agents and supports vim nav while letting ctrl-` bubble", async () => {
+  const manifest = JSON.parse(await readFile(new URL("../defaults/mods/sheet-side/mod.json", import.meta.url), "utf8"));
+  expect(manifest.focusable).toBe(true);
+  expect(manifest.focusable_parts).toEqual(["spaces", "agents"]);
+
+  // Spaces: l expands tabs, second l steps into t1, j moves to t2, enter selects t2 + returns to pane, h returns + collapses, esc returns to pane, ctrl-` bubbles.
+  const spaceSnapshot = [
+    { id: "s1", name: "general", folder: "/a", active: true, tabs: [{ id: "t1", name: "one", active: true }, { id: "t2", name: "two" }] },
+    { id: "s2", name: "api", folder: "/b", active: false, tabs: [{ id: "t3", name: "three" }] },
+  ];
+  const sh = spaceHarness({ spaces: spaceSnapshot });
+  let stopped = 0;
+  const scx = { ...sh.cx, stop_propagation() { stopped++; } };
+  sh.list.rows(sh.t, false, spaceSnapshot, true);
+  sh.list.focusInitial();
+  expect(sh.list.cursor).toBe("space:s1");
+  sh.list.handleKey({ key: "`", modifiers: { control: true } }, scx);
+  expect(stopped).toBe(0);
+  sh.list.handleKey({ key: "l" }, scx);
+  expect(sh.list.open.has("s1")).toBe(true);
+  sh.list.rows(sh.t, false, spaceSnapshot, true);
+  sh.list.handleKey({ key: "l" }, scx);
+  expect(sh.list.cursor).toBe("tab:t1");
+  sh.list.handleKey({ key: "j" }, scx);
+  expect(sh.list.cursor).toBe("tab:t2");
+  sh.list.handleKey({ key: "enter" }, scx);
+  expect(sh.ran).toEqual([["tab.select", { id: "t2" }], ["focus.cycle", { direction: "pane" }]]);
+  sh.ran.length = 0;
+  sh.list.handleKey({ key: "h" }, scx);
+  expect(sh.list.cursor).toBe("space:s1");
+  sh.list.handleKey({ key: "h" }, scx);
+  expect(sh.list.open.has("s1")).toBe(false);
+  sh.list.rows(sh.t, false, spaceSnapshot, true);
+  sh.list.handleKey({ key: "j" }, scx);
+  expect(sh.list.cursor).toBe("space:s2");
+  sh.list.handleKey({ key: "escape" }, scx);
+  expect(sh.ran).toEqual([["focus.cycle", { direction: "pane" }]]);
+
+  // Agents: handoff + agent + sub-agent nav, l/h fold helpers, enter activates + returns to pane, ctrl-` bubbles.
+  const svgs: { path: string; color?: unknown }[] = [];
+  const imgs: string[] = [];
+  const ran: [string, unknown][] = [];
+  const storage = new Map<string, string>();
+  const program = { name: "Claude", key: "claude", agent: true };
+  const agentSnapshot = [
+    { address: "t1", pane: "p1", tab: "t1", space: "s1", space_name: "general", program, title: "Task 1", status: "working", seq: 1, pinned: false },
+  ];
+  const termSnapshot = [
+    { address: "t1", parent: null, state: "live", status: "working", program, labels: {} },
+    { address: "t2", parent: "t1", state: "live", status: "working", program, labels: {} },
+  ];
+  const handoffPane = { pane: "pb1", tab: "t2", space: "s1", space_name: "general", mod: "native-browser", title: "Stripe", url: "https://stripe.com", handoff: { message: "Sign in", requested_at: new Date().toISOString() } };
+  const elFactory = () => makeElement(svgs, imgs).proxy;
+  const bindings: Record<string, unknown> = {
+    div: elFactory,
+    h_flex: elFactory,
+    svg: (path: string) => { svgs.push({ path }); return elFactory(); },
+    image: (path: string) => { imgs.push(path); return elFactory(); },
+    agents: () => agentSnapshot,
+    terminals: () => termSnapshot,
+    panes: () => [{ tab: "t1", terminal: "t1", program, title: "Task 1" }, handoffPane],
+    focused: () => ({ block: "agents", agent: "t1" }),
+    spaces: () => spaceSnapshot,
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    run: (cmd: string, args: unknown) => ran.push([cmd, args]),
+    shared: () => "priority",
+    setAgentOrder() {},
+    window: () => ({ visible: true }),
+    layoutOptions: () => ({ helpers: "show" }),
+    localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },
+  };
+  const { AgentList } = new Function(...Object.keys(bindings), `${agentsSource}\nreturn { AgentList };`)(...Object.values(bindings));
+  stopped = 0;
+  const acx = { notify() {}, stop_propagation() { stopped++; }, spawn(fn: any) { fn({ notify() {} }); }, timer: { every() {}, after() {} } };
+  const scroll = { scroll_to_item() {} };
+  const agentList = new AgentList(acx, false);
+  const t = new Proxy({ blocked: "#e06c75", accent: "#61afef", foreground: "#ffffff", muted: "#aaaaaa", dim: "#666666" } as Record<string, string>, {
+    get: (target, prop: string) => target[prop] ?? "#000000",
+  });
+  agentList.rows(t, false, undefined, undefined, true);
+  agentList.focusInitial(scroll);
+  expect(agentList.cursor).toBe("ag:t1");
+  agentList.handleKey({ key: "`", modifiers: { control: true } }, acx, scroll);
+  expect(stopped).toBe(0);
+  agentList.handleKey({ key: "l" }, acx, scroll);
+  expect(agentList.cursor).toBe("sub:t2");
+  agentList.handleKey({ key: "h" }, acx, scroll);
+  expect(agentList.cursor).toBe("ag:t1");
+  agentList.handleKey({ key: "h" }, acx, scroll);
+  expect(JSON.parse(storage.get("helpers.folded")!)).toEqual({ t1: true });
+  agentList.handleKey({ key: "g" }, acx, scroll);
+  expect(agentList.cursor).toBe("grp:status-blocked");
+  agentList.handleKey({ key: "j" }, acx, scroll);
+  expect(agentList.cursor).toBe("bh:pb1");
+  agentList.handleKey({ key: "enter" }, acx, scroll);
+  expect(ran).toEqual([["pane.focus", { pane: "pb1" }], ["focus.cycle", { direction: "pane" }]]);
+  ran.length = 0;
+  agentList.handleKey({ key: "escape" }, acx, scroll);
+  expect(ran).toEqual([["focus.cycle", { direction: "pane" }]]);
+});

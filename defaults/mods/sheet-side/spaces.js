@@ -251,6 +251,8 @@ export class SpaceList {
     this.listCount = 0;
     this.rowKeys = [];
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
+    this.cursor = null;
+    this.nav = [];
     this.machines = [];
     this.machinesLoaded = false;
     try {
@@ -636,29 +638,165 @@ export class SpaceList {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
+  initialCursor() {
+    const active = spaces().find((s) => s.active);
+    if (active) {
+      if (this.open.has(active.id)) {
+        const activeTab = (active.tabs ?? []).find((tab) => tab.active && !tab.settled);
+        if (activeTab && this.nav.some((n) => n.key === `tab:${activeTab.id}`)) return `tab:${activeTab.id}`;
+      }
+      if (this.nav.some((n) => n.key === `space:${active.id}`)) return `space:${active.id}`;
+    }
+    return this.nav.find((n) => n.kind === "space")?.key ?? this.nav[0]?.key ?? null;
+  }
+
+  focusInitial(scroll = this.scroll) {
+    this.cursor = this.initialCursor();
+    const item = this.nav.find((n) => n.key === this.cursor);
+    if (item && scroll?.scroll_to_item) scroll.scroll_to_item(item.rowIndex);
+  }
+
+  selectCursor(key, cx, scroll = this.scroll) {
+    this.cursor = key;
+    const item = this.nav.find((n) => n.key === key);
+    if (item && scroll?.scroll_to_item) scroll.scroll_to_item(item.rowIndex);
+    cx.notify();
+  }
+
+  handleKey(e, cx, scroll = this.scroll) {
+    const m = e.modifiers ?? {};
+    if (m.control || m.platform || m.alt) return;
+    const k = e.key;
+    if (k === "escape") {
+      cx.stop_propagation();
+      run("focus.cycle", { direction: "pane" });
+      return;
+    }
+    if (!this.nav.length) return;
+    let idx = this.nav.findIndex((n) => n.key === this.cursor);
+    if (idx < 0) {
+      const init = this.initialCursor();
+      idx = Math.max(0, this.nav.findIndex((n) => n.key === init));
+    }
+    const item = this.nav[idx];
+    const saveOpen = () => this.save("spaces.open", [...this.open]);
+    const toggleMachine = (machine) => {
+      this.folded.has(machine) ? this.folded.delete(machine) : this.folded.add(machine);
+      this.save("machines.folded", [...this.folded]);
+      cx.notify();
+    };
+    if (k === "j" || k === "down") {
+      cx.stop_propagation();
+      this.selectCursor(this.nav[Math.min(this.nav.length - 1, idx + 1)].key, cx, scroll);
+    } else if (k === "k" || k === "up") {
+      cx.stop_propagation();
+      this.selectCursor(this.nav[Math.max(0, idx - 1)].key, cx, scroll);
+    } else if (k === "g") {
+      cx.stop_propagation();
+      const target = m.shift ? this.nav[this.nav.length - 1] : this.nav[0];
+      this.selectCursor(target.key, cx, scroll);
+    } else if (k === "l" || k === "right") {
+      cx.stop_propagation();
+      if (item.kind === "machine") {
+        if (this.folded.has(item.machine)) {
+          this.folded.delete(item.machine);
+          this.save("machines.folded", [...this.folded]);
+          cx.notify();
+        } else if (this.nav[idx + 1]?.kind === "space" && this.nav[idx + 1].machine === item.machine) {
+          this.selectCursor(this.nav[idx + 1].key, cx, scroll);
+        }
+      } else if (item.kind === "space") {
+        const tabs = (item.space.tabs ?? []).filter((tab) => !tab.settled);
+        if (tabs.length && !item.collapsed) {
+          if (!this.open.has(item.space.id)) {
+            this.open.add(item.space.id);
+            saveOpen();
+            cx.notify();
+          } else {
+            this.selectCursor(`tab:${tabs[0].id}`, cx, scroll);
+          }
+        } else {
+          run("space.select", { id: item.space.id });
+          run("focus.cycle", { direction: "pane" });
+        }
+      } else {
+        run("tab.select", { id: item.tab.id });
+        run("focus.cycle", { direction: "pane" });
+      }
+    } else if (k === "h" || k === "left") {
+      cx.stop_propagation();
+      if (item.kind === "tab") {
+        this.selectCursor(`space:${item.space.id}`, cx, scroll);
+      } else if (item.kind === "space") {
+        if (this.open.has(item.space.id) && !item.collapsed) {
+          this.open.delete(item.space.id);
+          saveOpen();
+          cx.notify();
+        } else {
+          const parentKey = `machine:${item.machine ?? "local"}`;
+          if (this.nav.some((n) => n.key === parentKey)) this.selectCursor(parentKey, cx, scroll);
+        }
+      } else if (item.kind === "machine" && !this.folded.has(item.machine)) {
+        this.folded.add(item.machine);
+        this.save("machines.folded", [...this.folded]);
+        cx.notify();
+      }
+    } else if (k === " " || k === "space") {
+      cx.stop_propagation();
+      if (item.kind === "machine") {
+        toggleMachine(item.machine);
+      } else if (item.kind === "space") {
+        const tabs = (item.space.tabs ?? []).filter((tab) => !tab.settled);
+        if (tabs.length && !item.collapsed) {
+          this.open.has(item.space.id) ? this.open.delete(item.space.id) : this.open.add(item.space.id);
+          saveOpen();
+          cx.notify();
+        } else {
+          run("space.select", { id: item.space.id });
+        }
+      } else {
+        run("tab.select", { id: item.tab.id });
+      }
+    } else if (k === "enter") {
+      cx.stop_propagation();
+      if (item.kind === "machine") {
+        toggleMachine(item.machine);
+      } else {
+        if (item.kind === "space") run("space.select", { id: item.space.id });
+        else run("tab.select", { id: item.tab.id });
+        run("focus.cycle", { direction: "pane" });
+      }
+    }
+  }
+
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed, sp, ms, colors) {
+  grouped(t, collapsed, sp, ms, colors, hasFocus = false) {
     const ps = panes();
     const { leadByTab, handoffTabs } = tabPanesMap(ps);
     const rows = this.ordered(sp, ms, ps);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const rowKeys = [];
+    const nav = [];
     const drawAll = (list, offset) => {
       const out = [];
       let at = -1;
       for (const r of list) {
         if (r.w.active && at < 0) at = out.length;
         const fill = markFill(t, colors[r.w.id]);
-        rowKeys.push({ key: `space:${r.w.id}`, rowIndex: offset + out.length });
+        const rowIndex = offset + out.length;
+        rowKeys.push({ key: `space:${r.w.id}`, rowIndex });
+        nav.push({ key: `space:${r.w.id}`, kind: "space", space: r.w, machine: r.w.machine ?? null, collapsed, rowIndex });
         if (collapsed) {
-          out.push(this.compact(r, t, fill, fromIndex, sp, handoffTabs));
+          out.push(this.compact(r, t, fill, fromIndex, sp, handoffTabs, hasFocus));
         } else {
-          out.push(this.row(r, t, fill, fromIndex, sp, handoffTabs));
+          out.push(this.row(r, t, fill, fromIndex, sp, handoffTabs, hasFocus));
           if (this.open.has(r.w.id)) {
             const visibleTabs = (r.w.tabs ?? []).filter((tab) => !tab.settled);
-            const tabEls = this.tabRows(r.w, t, fill, leadByTab, handoffTabs, sp);
+            const tabEls = this.tabRows(r.w, t, fill, leadByTab, handoffTabs, sp, hasFocus);
             visibleTabs.forEach((tab, ti) => {
-              rowKeys.push({ key: `tab:${tab.id}`, rowIndex: offset + out.length + ti });
+              const tabRowIndex = offset + out.length + ti;
+              rowKeys.push({ key: `tab:${tab.id}`, rowIndex: tabRowIndex });
+              nav.push({ key: `tab:${tab.id}`, kind: "tab", tab, space: r.w, rowIndex: tabRowIndex });
             });
             out.push(...tabEls);
           }
@@ -680,12 +818,14 @@ export class SpaceList {
     if (!remote.length) {
       if (loading(null) && !rows.length) {
         this.rowKeys = rowKeys;
+        this.nav = [];
         this.listCount = 1;
         return [loadingRow(null)];
       }
       const [drawn, at] = drawAll(rows, 0);
       this.activeAt = at;
       this.rowKeys = rowKeys;
+      this.nav = nav;
       this.listCount = drawn.length;
       return drawn;
     }
@@ -700,9 +840,13 @@ export class SpaceList {
       const folded = this.folded.has(m);
       const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
       const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
-      const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
-        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
-        .cursor_pointer().hover(s => s.bg(t.hover))
+      const headCur = hasFocus && this.cursor === `machine:${m ?? "local"}`;
+      nav.push({ key: `machine:${m ?? "local"}`, kind: "machine", machine: m, rowIndex: before });
+      const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(6).text_size(11).text_color(t.dim)
+        .border_1().border_color(headCur ? t.accent : "#00000000")
+        .when(headCur, el => el.bg(alpha(t.accent, "1f")))
+        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
+        .cursor_pointer().when(!headCur, el => el.hover(s => s.bg(t.hover)))
         .on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
           folded ? this.folded.delete(m) : this.folded.add(m);
@@ -751,6 +895,7 @@ export class SpaceList {
       return items;
     });
     this.rowKeys = rowKeys;
+    this.nav = nav;
     this.listCount = result.length;
     return result;
   }
@@ -784,9 +929,10 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp, handoffTabs = new Set()) {
+  row({ w, i, g, tree }, t, fill, fromIndex, sp, handoffTabs = new Set(), hasFocus = false) {
     const on = w.active;
     const open = this.open.has(w.id);
+    const cur = hasFocus && this.cursor === `space:${w.id}`;
     const label = spaceLabel(w);
     const emoji = EMOJI.exec(label)?.[0];
     const letters = lettersOn();
@@ -805,11 +951,12 @@ export class SpaceList {
       .rounded(7)
       .tooltip(spaceTooltip(w, i, g, window()?.platform))
       .border_1()
-      .border_color(tabSpaceTarget ? t.accent : "#00000000")
-      .when(tabSpaceTarget, (el) => el.bg(alpha(t.accent, "20")))
-      .when(!tabSpaceTarget && on, (el) => el.bg(t.selected))
-      .when(!tabSpaceTarget && !on, (el) => el.hover((s) => paneSpaceTarget ? s.bg(t.hover).border_color(t.accent) : s.bg(t.hover)))
-      .when(!tabSpaceTarget && on && paneSpaceTarget, (el) => el.hover((s) => s.border_color(t.accent)))
+      .border_color(cur || tabSpaceTarget ? t.accent : "#00000000")
+      .when(cur, (el) => el.bg(alpha(t.accent, "1f")))
+      .when(!cur && tabSpaceTarget, (el) => el.bg(alpha(t.accent, "20")))
+      .when(!cur && !tabSpaceTarget && on, (el) => el.bg(t.selected))
+      .when(!cur && !tabSpaceTarget && !on, (el) => el.hover((s) => paneSpaceTarget ? s.bg(t.hover).border_color(t.accent) : s.bg(t.hover)))
+      .when(!cur && !tabSpaceTarget && on && paneSpaceTarget, (el) => el.hover((s) => s.border_color(t.accent)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
@@ -898,7 +1045,7 @@ export class SpaceList {
       );
   }
 
-  tabRows(w, t, fill, leadByTab, handoffTabs = new Set(), sp = spaces()) {
+  tabRows(w, t, fill, leadByTab, handoffTabs = new Set(), sp = spaces(), hasFocus = false) {
     if (!this.open.has(w.id)) return [];
     const allTabs = w.tabs ?? [];
     const drag = this.tabPressed;
@@ -907,6 +1054,7 @@ export class SpaceList {
       const p = leadByTab.get(tab.id);
       const icon = tabIcon(p, t);
       const on = w.active && tab.active;
+      const cur = hasFocus && this.cursor === `tab:${tab.id}`;
       const paneDrag = shared("pane.drag");
       const paneTabTarget = Boolean(paneDrag && (paneDrag.machine ?? null) === (w.machine ?? null) && paneDrag.tab !== tab.id);
       const myIdx = allTabs.findIndex((x) => x.id === tab.id);
@@ -926,10 +1074,11 @@ export class SpaceList {
         .rounded(7)
         .text_size(12.5)
         .border_1()
-        .border_color(on ? t.input : "#00000000")
-        .when(on, (el) => el.bg(t.selected).child(div().absolute().left(2).w(2).h(12).rounded_full().bg(fill)))
-        .when(!on, (el) => el.hover((s) => paneTabTarget ? s.bg(t.hover).border_color(t.accent) : s.bg(t.hover)))
-        .when(on && paneTabTarget, (el) => el.hover((s) => s.border_color(t.accent)))
+        .border_color(cur ? t.accent : on ? t.input : "#00000000")
+        .when(cur, (el) => el.bg(alpha(t.accent, "1f")))
+        .when(!cur && on, (el) => el.bg(t.selected).child(div().absolute().left(2).w(2).h(12).rounded_full().bg(fill)))
+        .when(!cur && !on, (el) => el.hover((s) => paneTabTarget ? s.bg(t.hover).border_color(t.accent) : s.bg(t.hover)))
+        .when(!cur && on && paneTabTarget, (el) => el.hover((s) => s.border_color(t.accent)))
         .when(isDragged, (el) => el.opacity(0.5))
         .when(isDropTarget, (el) => el.child(
           div().absolute().left(24).right(6).h(2).bg(t.accent)
@@ -1003,11 +1152,12 @@ export class SpaceList {
     });
   }
 
-  compact({ w, i, g, tree }, t, fill, fromIndex = -1, sp = spaces(), handoffTabs = new Set()) {
+  compact({ w, i, g, tree }, t, fill, fromIndex = -1, sp = spaces(), handoffTabs = new Set(), hasFocus = false) {
     const label = spaceLabel(w);
     const emoji = EMOJI.exec(label)?.[0];
     const visibleTabs = (w.tabs ?? []).filter((tab) => !tab.settled);
     const alertStatus = visibleTabs.some((tab) => handoffTabs.has(tab.id)) ? "blocked" : w.status;
+    const cur = hasFocus && this.cursor === `space:${w.id}`;
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -1016,8 +1166,11 @@ export class SpaceList {
       .rounded(6)
       .justify_center()
       .items_center()
-      .when(w.active, (el) => el.bg(t.selected))
-      .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+      .border_1()
+      .border_color(cur ? t.accent : "#00000000")
+      .when(cur, (el) => el.bg(alpha(t.accent, "1f")))
+      .when(!cur && w.active, (el) => el.bg(t.selected))
+      .when(!cur && !w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(2).right(2).h(2).bg(t.accent)
@@ -1062,7 +1215,7 @@ export class SpaceList {
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, alertStatus)).child(glyph(alertStatus))));
   }
 
-  rows(t, collapsed, sp) {
+  rows(t, collapsed, sp, hasFocus = false) {
     const ms = machines();
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
@@ -1087,6 +1240,6 @@ export class SpaceList {
       changed = true;
     }
     if (changed) setShared("space.colors", colors);
-    return this.grouped(t, collapsed, sp, ms, colors);
+    return this.grouped(t, collapsed, sp, ms, colors, hasFocus);
   }
 }
