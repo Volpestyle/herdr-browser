@@ -376,3 +376,93 @@ test("a long overflow menu scrolls to the keyboard selection in both directions"
   expect(sheet.scrolledTo).toEqual([11, 0, 1, 0, 11]);
   expect(sheet.picked).toEqual(["tab-11"]);
 });
+
+function sheetTabsCustom(overrides: Record<string, unknown>, hidden?: string[]) {
+  const scroll = { scroll_to_item() {}, offset: () => ({ x: 0 }), viewport_size: () => ({ width: 400 }) };
+  const path = { move_to: () => path, line_to: () => path, close: () => path, build() {} };
+  const globals: Record<string, unknown> = {
+    ...values, v_flex: element,
+    props: () => ({ hidden }), closeOverlay() {},
+    ScrollHandle: { new: () => scroll },
+    PathBuilder: { fill: () => path }, Background: { linear_gradient() {} },
+    globalThis: { window: { paint_path: element } },
+    SIDEBAR: { id: "sidebar" }, findNode: () => null, rememberWidth() {}, sidebarMode: () => "rail",
+    ...overrides,
+  };
+  const SheetTabs = new Function(...Object.keys(globals), sheetSource.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(globals));
+  const view = new SheetTabs();
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    notify() {}, stop_propagation() {},
+    timer: { after: () => ({ cancel() {} }) },
+  };
+  view.init(undefined, cx);
+  return { view, cx };
+}
+
+test("sheet-tabs renders browser titles, multicolor/tinted/globe icons, and handoff dots in strip and overflow menu", () => {
+  const svgs: { path: string; color?: unknown }[] = [];
+  const imgs: string[] = [];
+  const browserTabs = [
+    { id: "t1", name: "", named: false, active: true },
+    { id: "t2", name: "", named: false },
+    { id: "t3", name: "Docs", named: true },
+  ];
+  const browserPanes = [
+    { pane: "p1", tab: "t1", mod: "native-browser", title: "Linear", url: "https://linear.app/vibes", icon: "mods/native-browser/sites/linear.svg", icon_tint: true, icon_color: "#5E6AD2", handoff: { message: "Sign in" } },
+    { pane: "p2", tab: "t2", mod: "native-browser", title: "native-browser", url: "https://www.gitlab.com/team", icon: "mods/native-browser/sites/gitlab.svg", icon_tint: false, icon_color: null },
+    { pane: "p3", tab: "t3", mod: "native-browser", title: "Ignored", url: "about:blank" },
+  ];
+  const overrides = {
+    spaces: () => [{ id: "s1", active: true, tabs: browserTabs }],
+    panes: () => browserPanes,
+    theme: () => ({ blocked: "#e06c75", done: "#98c379", foreground: "#ffffff", muted: "#888888" }),
+    svg: (path: string) => { const el = element(); svgs.push({ path, get color() { return el.calls.text_color?.[0]; } }); return el; },
+    image: (path: string) => { imgs.push(path); return element(); },
+  };
+  const { view, cx } = sheetTabsCustom(overrides);
+  const root = view.render(cx) as Element;
+  expect(svgs.find(s => s.path === "mods/native-browser/sites/linear.svg")?.color).toBe("#5E6AD2");
+  expect(imgs).toContain("mods/native-browser/sites/gitlab.svg");
+  expect(svgs.some(s => s.path === "mods/native-browser/browser.svg")).toBe(true);
+  const tab1 = root.findById("tab-t1")!;
+  const tab2 = root.findById("tab-t2")!;
+  const tab3 = root.findById("tab-t3")!;
+  expect(JSON.stringify(tab1.nodes)).toContain("Linear");
+  expect(JSON.stringify(tab2.nodes)).toContain("gitlab.com");
+  expect(JSON.stringify(tab3.nodes)).toContain("Docs");
+  expect(tab1.nodes.some(n => n?.calls?.bg?.[0] === "#e06c75")).toBe(true);
+  expect(tab2.nodes.some(n => n?.calls?.bg?.[0] === "#e06c75")).toBe(false);
+
+  // Overflow popup also carries browser icons, titles, and handoff dots.
+  svgs.length = 0; imgs.length = 0;
+  const menu = sheetTabsCustom(overrides, ["t1", "t2", "t3"]);
+  const menuRoot = menu.view.render(menu.cx) as Element;
+  expect(svgs.find(s => s.path === "mods/native-browser/sites/linear.svg")?.color).toBe("#5E6AD2");
+  expect(imgs).toContain("mods/native-browser/sites/gitlab.svg");
+  expect(svgs.some(s => s.path === "mods/native-browser/browser.svg")).toBe(true);
+  expect(menuRoot.findById("hidden-tab-t1")!.nodes.some(n => n?.calls?.bg?.[0] === "#e06c75")).toBe(true);
+  expect(menuRoot.findById("hidden-tab-t2")!.nodes.some(n => n?.calls?.bg?.[0] === "#e06c75")).toBe(false);
+});
+
+test("dropping a dragged pane onto another sheet-tab or + runs pane.move and clears pane.drag", () => {
+  const ran: [string, unknown][] = [];
+  let drag: unknown = { pane: "p1", tab: "t1", space: "s1", machine: null };
+  const { view, cx } = sheetTabsCustom({
+    panes: () => [{ pane: "p1", tab: "t1" }, { pane: "p2", tab: "t1" }],
+    shared: (key: string) => (key === "pane.drag" ? drag : null),
+    setShared: (key: string, val: unknown) => { if (key === "pane.drag") drag = val; },
+    run: (cmd: string, args: unknown) => ran.push([cmd, args]),
+  });
+  let root = view.render(cx) as Element;
+  (root.findById("tab-t2")!.calls.on_mouse_up[1] as any)({}, { stop_propagation() {} });
+  expect(drag).toBeNull();
+  expect(ran).toEqual([["pane.move", { pane: "p1", tab: "t2" }]]);
+
+  ran.length = 0;
+  drag = { pane: "p1", tab: "t1", space: "s1", machine: null };
+  root = view.render(cx) as Element;
+  (root.findById("tab-new")!.calls.on_mouse_up[1] as any)({}, { stop_propagation() {} });
+  expect(drag).toBeNull();
+  expect(ran).toEqual([["pane.move", { pane: "p1", tab: "new", space: "s1" }]]);
+});

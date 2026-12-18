@@ -8,11 +8,29 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
 
+function browserIcon(lead, fallback) {
+  const path = lead?.icon || "mods/native-browser/browser.svg";
+  if (lead?.icon_tint === false) return image(path).w(14).h(14).flex_none();
+  return svg(path).size(13).flex_none().text_color(lead?.icon_color || fallback);
+}
+
+function browserLabel(lead) {
+  const title = (lead?.title ?? "").trim();
+  if (title && title !== "native-browser" && title !== "Browser") return title;
+  if (lead?.url) {
+    try {
+      const u = new URL(lead.url);
+      if (u.host) return u.host.replace(/^www\./, "");
+    } catch {}
+  }
+  return "Browser";
+}
+
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
 // title, as the agents list does; a name the person gave stays.
 function label(tab, lead) {
   const prog = lead?.program?.name;
-  const base = tab.named ? tab.name : prog ?? "Terminal";
+  const base = tab.named ? tab.name : prog ?? (lead?.mod === "native-browser" ? browserLabel(lead) : "Terminal");
   if (!lead?.program?.agent) return base;
   const live = clean(lead.title);
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
@@ -188,6 +206,13 @@ export default class Tabs extends View {
   renderMenu(t) {
     const close = () => closeOverlay(props().overlay);
     const allPanes = panes();
+    const leadByTab = new Map();
+    const handoffTabs = new Set();
+    for (const p of allPanes) {
+      if (p?.mod === "native-browser" && p.handoff?.message) handoffTabs.add(p.tab);
+      const current = leadByTab.get(p.tab);
+      if (!current || (!current.program?.agent && p.program?.agent)) leadByTab.set(p.tab, p);
+    }
     const tabs = (spaces().find(s => s.active)?.tabs ?? []).filter(tab => this.menu.ids.includes(tab.id));
     const pick = tab => { close(); run("tab.select", { id: tab.id }); };
     return v_flex().id("hidden-tabs").track_focus(this.menu.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
@@ -204,15 +229,18 @@ export default class Tabs extends View {
         cx.notify();
       })
       .children(tabs.map((tab, i) => {
-        const lead = allPanes.find(p => p.tab === tab.id && p.program?.agent) ?? allPanes.find(p => p.tab === tab.id);
-        const program = lead?.program;
+        const lead = leadByTab.get(tab.id);
+        const program = lead?.program, browser = lead?.mod === "native-browser";
+        const tabStatus = handoffTabs.has(tab.id) ? "blocked" : tab.status;
         return h_flex().id(`hidden-tab-${tab.id}`).h(31).px(8).gap(9).rounded(7).items_center().flex_none()
           .text_color(t.foreground).when(i === this.menu.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
           .on_click(() => pick(tab))
-          .child(div().size(14).flex_none().when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14))))
+          .child(div().size(14).flex_none().flex().items_center().justify_center()
+            .when(browser, el => el.child(browserIcon(lead, t.muted)))
+            .when(!browser && Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14))))
           .child(div().flex_1().min_w(0).truncate().child(label(tab, lead)))
-          .when(tab.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-          .when(tab.status === "blocked" || tab.status === "done", el => el.child(div().size(6).rounded(3).flex_none().bg(t[tab.status])));
+          .when(tabStatus === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+          .when(tabStatus === "blocked" || tabStatus === "done", el => el.child(div().size(6).rounded(3).flex_none().bg(t[tabStatus])));
       }));
   }
 
@@ -223,7 +251,18 @@ export default class Tabs extends View {
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
+    // Read panes once per render: every host read copies the full pane list into JS.
     const allPanes = panes();
+    const leadByTab = new Map();
+    const handoffTabs = new Set();
+    for (const p of allPanes) {
+      if (p?.mod === "native-browser" && p.handoff?.message) handoffTabs.add(p.tab);
+      const current = leadByTab.get(p.tab);
+      if (!current || (!current.program?.agent && p.program?.agent)) leadByTab.set(p.tab, p);
+    }
+    const paneDrag = shared("pane.drag");
+    const canDropPane = Boolean(paneDrag && (paneDrag.machine ?? null) === (space?.machine ?? null));
+    const canPopPane = canDropPane && allPanes.filter(p => p.tab === paneDrag.tab).length > 1;
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
     this.syncSidebar(sidebar);
@@ -270,30 +309,41 @@ export default class Tabs extends View {
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
     const foot = side => svg(`mods/sheet-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
     const item = (c, i) => {
-      const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
-      const program = lead?.program;
+      const lead = leadByTab.get(c.id);
+      const program = lead?.program, browser = lead?.mod === "native-browser";
+      const tabStatus = handoffTabs.has(c.id) ? "blocked" : c.status;
       const name = label(c, lead);
       const programSheet = c.active && sheetColor;
       const ink = c.active ? sheetInk ?? t.foreground : t.muted;
       const squeeze = c.active && narrowTab;
+      const paneTarget = canDropPane && paneDrag.tab !== c.id;
       const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
         .when(c.active, el => el.bg(sheetColor ?? t.background).font_medium()
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
+        .when(paneTarget, el => el.border(1).border_color(t.accent))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
         .text_color(ink)
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
-        .on_mouse_up("left", () => {
+        .on_mouse_up("left", (_e, cx) => {
+          const drag = shared("pane.drag");
+          if (drag && (drag.machine ?? null) === (space?.machine ?? null) && drag.tab !== c.id) {
+            cx?.stop_propagation?.();
+            setShared("pane.drag", null);
+            run("pane.move", { pane: drag.pane, tab: c.id });
+            return;
+          }
           const from = this.pressed; this.pressed = null;
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
           else run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
+        .when(browser, el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6).child(browserIcon(lead, ink))))
+        .when(!browser && Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
         .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
-        .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(!squeeze && tabStatus === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .when(!squeeze && (tabStatus === "blocked" || tabStatus === "done"), el => el.child(div().size(6).rounded(3).bg(t[tabStatus])))
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
@@ -349,8 +399,16 @@ export default class Tabs extends View {
         this.rowWidth = width;
         cx.notify();
       })
-      .on_window_mouse_move(e => { if (e.pressed_button !== "left") this.pressed = null; })
-      .on_mouse_up("left", () => { this.pressed = null; })
+      .on_window_mouse_move(e => {
+        if (e.pressed_button !== "left") {
+          this.pressed = null;
+          if (shared("pane.drag")) setShared("pane.drag", null);
+        }
+      })
+      .on_mouse_up("left", () => {
+        this.pressed = null;
+        if (shared("pane.drag")) setShared("pane.drag", null);
+      })
       .on_scroll_wheel((e, cx) => { this.wheel(e); this.measure(cx); })
       .when(Boolean(sidebar?.hidden), el => el.child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .child(Button.new("restore-sidebar").size(28).flex_none().flex().items_center().justify_center().rounded(6)
@@ -366,7 +424,16 @@ export default class Tabs extends View {
         .when(hiddenRight.length > 0, el => el.child(fade("right"))))
       .when(hiddenRight.length > 0, el => el.child(more("right", hiddenRight)))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
-        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
+        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))
+          .when(canPopPane, el => el.border(1).border_color(t.accent))
+          .on_mouse_up("left", (_e, cx) => {
+            const drag = shared("pane.drag");
+            if (drag && (drag.machine ?? null) === (space?.machine ?? null) && space?.id) {
+              cx?.stop_propagation?.();
+              setShared("pane.drag", null);
+              run("pane.move", { pane: drag.pane, tab: "new", space: space.id });
+            }
+          })))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))

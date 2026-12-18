@@ -1,10 +1,21 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home } from "herdr";
+import { panes, spaces, props, run, openOverlay, theme, home, shared, setShared } from "herdr";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}
+
+function browserIcon(p, color) {
+  const path = p?.icon || "mods/native-browser/browser.svg";
+  if (p?.icon_tint === false) return image(path).w(14).h(14).flex_none();
+  return svg(path).size(13).flex_none().text_color(p?.icon_color || color);
+}
+
+function browserSubtitle(url) {
+  if (!url || url === "about:blank") return "";
+  return url.replace(/^https?:\/\//, "").replace(/^www\./, "");
 }
 
 function folder(cwd) {
@@ -43,6 +54,7 @@ export default class Pane extends View {
       .rounded(4)
       .text_color(t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
         run(command, args);
@@ -58,11 +70,17 @@ export default class Pane extends View {
     const base = theme();
     const background = p.program_background;
     const t = background ? programInk(base, background) : base;
+    const browser = p.mod === "native-browser";
     // A program that sets no title leaves the terminal's address ("t16"): that isn't a name.
     const title = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
-    const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal";
-    const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
-    const st = p.status;
+    const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || (browser ? "Browser" : "terminal");
+    const pic = browser
+      ? browserIcon(p, p.focused ? t.foreground : t.dim)
+      : icon(p.program, 14, p.focused ? t.foreground : t.dim);
+    const sub = p.branch ? `${folder(p.cwd)} · ${p.branch}` : p.cwd ? folder(p.cwd) : browser ? browserSubtitle(p.url) : "";
+    const st = browser && p.handoff?.message ? "blocked" : p.status;
+    const sp = spaces().find((s) => (s.tabs ?? []).some((c) => c.id === p.tab));
+    const dragging = shared("pane.drag")?.pane === pane;
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
@@ -70,8 +88,20 @@ export default class Pane extends View {
       .gap(8)
       .items_center()
       .when(!background, el => el.bg(t.background))
+      .when(dragging, el => el.opacity(0.6))
       .text_size(12.5)
       .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
+      .on_mouse_down("left", (_e, cx) => {
+        setShared("pane.drag", { pane, tab: p.tab, space: sp?.id ?? null, machine: sp?.machine ?? null });
+        cx.notify();
+      })
+      .on_mouse_up("left", () => {
+        if (shared("pane.drag")?.pane === pane) setShared("pane.drag", null);
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "menu", kind: "popup", width: 210, props: { tab: "pane", target: { pane, terminal: p.terminal } } });
+      })
       .on_click(() => run("pane.focus", { pane }))
       .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
@@ -81,7 +111,7 @@ export default class Pane extends View {
         .on_click((_e, cx) => { cx.stop_propagation(); run("pane.zoom", { pane }); })
         .child(svg("mods/pane/unzoom.svg").size(12))
         .child(`Zoomed · ${all.filter(o => o.tab === p.tab).length} panes`)))
-      .child(div().flex_1().truncate().text_color(t.dim).child(p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
+      .child(div().flex_1().truncate().text_color(t.dim).child(sub))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
