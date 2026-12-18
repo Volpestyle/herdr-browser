@@ -525,4 +525,138 @@ class ChromiumFreshnessTests(unittest.TestCase):
         self.assertFalse(updater.restart_and_install({'status': 'installed'}))
 
 
+class CodecGuardAndDotfilesSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_default_build_engine_keeps_newer_installed_engine(self):
+        with patch.object(updater, 'source_engine', return_value='156.7.0+156.0.31'):
+            self.assertEqual(
+                updater.default_build_engine({'installed': {'engine': '158.1.1+158.0.7'}}),
+                '158.1.1+158.0.7',
+            )
+            self.assertEqual(
+                updater.default_build_engine({'installed': {'engine': '156.3.0+156.0.15'}}),
+                '156.7.0+156.0.31',
+            )
+            self.assertEqual(updater.default_build_engine({}), '156.7.0+156.0.31')
+
+    def test_build_candidate_refuses_stock_cef_over_h264_install_before_building(self):
+        local = self.root / 'local'
+        local.mkdir()
+        (local / 'feature.patch').write_text('patch')
+        installed = {
+            'tag': 'v0.1.21',
+            'patch': 'old',
+            'engine': '158.1.1+158.0.7',
+            'codecs': {'h264': True, 'cef': '158.0.7'},
+        }
+        state = {'status': 'installed', 'installed': installed}
+        with patch.object(updater, 'LOCAL', local), \
+                patch.object(updater, 'CEF_CODEC_VERSION', '158.0.7'), \
+                patch.object(updater, 'CEF_CODEC_ARCHIVE', self.root / 'missing-codecs.tar.bz2'), \
+                patch.object(updater, 'run', side_effect=AssertionError('should refuse before git/cargo')):
+            with self.assertRaisesRegex(RuntimeError, 'Refusing to replace an H.264/AAC install.*stock CEF 156.0.31'):
+                updater.build_candidate('v0.1.21', state, force=True, engine='156.7.0+156.0.31')
+            with self.assertRaisesRegex(RuntimeError, 'without the local codec archive'):
+                updater.build_candidate('v0.1.21', state, force=True, engine='158.1.1+158.0.7')
+        self.assertFalse((local / 'builds').exists())
+
+    def test_build_candidate_allows_stock_over_h264_when_explicitly_overridden(self):
+        local = self.root / 'local'
+        local.mkdir()
+        (local / 'feature.patch').write_text('patch')
+        state = {
+            'status': 'installed',
+            'installed': {
+                'tag': 'v0.1.21',
+                'patch': 'old',
+                'engine': '158.1.1+158.0.7',
+                'codecs': {'h264': True, 'cef': '158.0.7'},
+            },
+        }
+        fake = subprocess.CompletedProcess([], 0, stdout=b'/nonexistent\n')
+        stock = {'h264': False, 'cef': '159.0.1', 'warning': 'stock'}
+        with patch.object(updater, 'LOCAL', local), \
+                patch.object(updater, 'run', return_value=fake), \
+                patch.object(updater, 'git', return_value='commit'), \
+                patch.object(updater, 'pin_engine'), \
+                patch.object(updater, 'ensure_zig', return_value='zig'), \
+                patch.object(updater, 'build_step'), \
+                patch.object(updater, 'package', return_value=stock), \
+                patch.object(updater, 'announce_codec_loss'):
+            updater.build_candidate('v0.1.21', state, engine='159.0.0+159.0.1', allow_stock=True)
+        self.assertEqual(state['status'], 'staged')
+        self.assertEqual(state['pending']['codecs']['h264'], False)
+
+    def test_install_and_restart_refuse_stock_pending_over_h264_install(self):
+        candidate = self.root / 'staged/Herdr Browser.app'
+        candidate.mkdir(parents=True)
+        app = self.root / 'Applications/Herdr Browser.app'
+        app.mkdir(parents=True)
+        (app / 'marker').write_text('h264-working')
+        launcher = self.root / 'herdr-browser'
+        launcher.write_text('#!/bin/sh\n')
+        state = {
+            'status': 'staged',
+            'installed': {'tag': 'v0.1.21', 'engine': '158.1.1+158.0.7', 'codecs': {'h264': True, 'cef': '158.0.7'}},
+            'pending': {'bundle': str(candidate), 'tag': 'v0.1.21', 'engine': '156.7.0+156.0.31', 'codecs': {'h264': False, 'cef': '156.0.31'}},
+        }
+        calls = []
+        fake = subprocess.CompletedProcess([], 0, stdout=b'')
+        with patch.object(updater, 'APP', app), patch.object(updater, 'LOCAL', self.root / 'local'), \
+                patch.object(updater, 'run', side_effect=lambda args, **kw: calls.append(args) or fake):
+            with self.assertRaisesRegex(RuntimeError, 'Refusing to replace an H.264/AAC install'):
+                updater.install_pending(state)
+            with self.assertRaisesRegex(RuntimeError, 'Refusing to replace an H.264/AAC install'):
+                updater.restart_and_install(state, app=app, launcher=launcher, running=lambda _a: True)
+        # restart_and_install must fail before sending app.quit.
+        self.assertFalse(any('app.quit' in [str(x) for x in call] for call in calls))
+        self.assertEqual((app / 'marker').read_text(), 'h264-working')
+
+    def test_sync_dotfiles_pulls_fast_forward_and_runs_setup(self):
+        origin = self.root / 'origin.git'
+        subprocess.run(['git', 'init', '--bare', '-q', str(origin)], check=True)
+        seed = self.root / 'seed'
+        subprocess.run(['git', 'clone', '-q', str(origin), str(seed)], check=True)
+        for key, val in [('user.name', 'Test'), ('user.email', 'test@localhost')]:
+            subprocess.run(['git', '-C', str(seed), 'config', key, val], check=True)
+        setup = seed / 'scripts/herdr-browser-setup.py'
+        setup.parent.mkdir(parents=True)
+        setup.write_text(
+            'import sys\nfrom pathlib import Path\n'
+            'home = Path(sys.argv[sys.argv.index("--home") + 1])\n'
+            'home.mkdir(parents=True, exist_ok=True)\n'
+            '(home / "version.txt").write_text("v1")\n'
+            'print("Applied: " + str(home / "version.txt"))\n'
+        )
+        subprocess.run(['git', '-C', str(seed), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(seed), 'commit', '-qm', 'v1'], check=True)
+        subprocess.run(['git', '-C', str(seed), 'push', '-q', 'origin', 'HEAD'], check=True)
+
+        clone = self.root / 'dotfiles'
+        subprocess.run(['git', 'clone', '-q', str(origin), str(clone)], check=True)
+
+        # Advance origin so sync_dotfiles has a fast-forward commit to pull.
+        setup.write_text(setup.read_text().replace('"v1"', '"v2"'))
+        subprocess.run(['git', '-C', str(seed), 'commit', '-qam', 'v2'], check=True)
+        subprocess.run(['git', '-C', str(seed), 'push', '-q', 'origin', 'HEAD'], check=True)
+
+        app_home = self.root / 'app-home'
+        self.assertTrue(updater.sync_dotfiles(clone, app_home=app_home))
+        self.assertEqual((app_home / 'version.txt').read_text(), 'v2')
+
+        # A broken git remote warns on stderr instead of failing the update.
+        subprocess.run(['git', '-C', str(clone), 'remote', 'set-url', 'origin', str(self.root / 'missing.git')], check=True)
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertTrue(updater.sync_dotfiles(clone, app_home=app_home))
+        self.assertIn('dotfiles pull skipped', errors.getvalue())
+
+        # Missing dotfiles directory is a quiet no-op.
+        self.assertFalse(updater.sync_dotfiles(self.root / 'no-such-dotfiles', app_home=app_home))
+
+
 if __name__ == '__main__': unittest.main()

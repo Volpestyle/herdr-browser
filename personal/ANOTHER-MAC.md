@@ -16,10 +16,11 @@ another Mac on the same LAN without giving unattended SSH shell access:
 2. On the receiving Mac, install a wrapper at `~/.local/bin/herdr-browser-receive`
    that execs `python3 ~/dev/herdr-app-browser/personal/stage_receive.py`, and add
    the staging public key to `~/.ssh/authorized_keys` locked down with OpenSSH
-   `restrict`:
+   `restrict` across all RFC1918 private LAN ranges (so switching Wi-Fi routers
+   does not break `stage_push.py`):
 
 ```text
-restrict,from="<lan-cidr>,fe80::/10",command="/Users/<user>/.local/bin/herdr-browser-receive" ssh-ed25519 <pubkey> herdr-browser-stage-only
+restrict,from="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fe80::/10",command="/Users/<user>/.local/bin/herdr-browser-receive" ssh-ed25519 <pubkey> herdr-browser-stage-only
 ```
 
 3. Push a signed bundle from the build Mac:
@@ -36,11 +37,17 @@ size limits, never executes the received binary, verifies `codesign --verify --d
 against the installed app's Apple designated requirement (or a pinned requirement
 at `~/.config/herdr-browser-stage/requirement`), refuses version/Chromium downgrades,
 and stages the bundle into `state.json` without quitting the running app. Activate it
-on the receiving Mac whenever you are ready to restart:
+on the receiving Mac whenever you are ready to restart (this also fast-forward pulls
+`~/dotfiles` and reapplies `herdr-browser-setup.py --apply` when present; pass
+`--no-dotfiles` to skip):
 
 ```sh
-herdr-browser-update install && open "$HOME/Applications/Herdr Browser.app"
+herdr-browser-update restart
 ```
+
+On a receiving Mac without the local proprietary codec archive, `herdr-browser-update`
+refuses to overwrite an installed `h264: true` build with a stock-CEF local build unless
+`--allow-stock` is passed explicitly.
 
 ## Copy the tested app manually
 

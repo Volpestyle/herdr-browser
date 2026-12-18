@@ -214,6 +214,55 @@ def validate_engine(version):
     return tuple(map(int, re.split(r'[.+]', version)))
 
 
+def engine_cef_version(version):
+    validate_engine(version)
+    return version.split('+', 1)[1] if '+' in version else version
+
+
+def default_build_engine(state):
+    """Keep a newer installed CEF engine instead of falling back to Cargo.lock."""
+    engine = source_engine()
+    installed = (state.get('installed') or {}).get('engine')
+    if installed:
+        try:
+            if validate_engine(installed) > validate_engine(engine):
+                return installed
+        except ValueError:
+            pass
+    return engine
+
+
+def assert_h264_preserved(state, *, engine=None, codecs=None, allow_stock=False):
+    """Refuse to replace an installed H.264/AAC build with stock CEF unless --allow-stock is set."""
+    if allow_stock:
+        return
+    installed = state.get('installed') or {}
+    if installed.get('codecs', {}).get('h264') is not True:
+        return
+    installed_cef = installed.get('codecs', {}).get('cef') or installed.get('engine') or 'unknown'
+    if codecs is not None:
+        if codecs.get('h264') is not True:
+            target_cef = codecs.get('cef') or (engine_cef_version(engine) if engine else 'unknown')
+            raise RuntimeError(
+                f'Refusing to replace an H.264/AAC install (CEF {installed_cef}) with stock CEF {target_cef}. '
+                'Push a signed codec build from the build Mac via stage_push.py, or pass --allow-stock to override.'
+            )
+        return
+    if engine is not None:
+        target_cef = engine_cef_version(engine)
+        if target_cef != CEF_CODEC_VERSION:
+            raise RuntimeError(
+                f'Refusing to replace an H.264/AAC install (CEF {installed_cef}) with stock CEF {target_cef} '
+                f'(pinned codec build is {CEF_CODEC_VERSION}). '
+                'Push a signed codec build from the build Mac via stage_push.py, or pass --allow-stock to override.'
+            )
+        if not CEF_CODEC_ARCHIVE.exists():
+            raise RuntimeError(
+                f'Refusing to replace an H.264/AAC install (CEF {installed_cef}) without the local codec archive '
+                f'{CEF_CODEC_ARCHIVE}. Push a signed codec build via stage_push.py, or pass --allow-stock to override.'
+            )
+
+
 def pin_engine(tree, version):
     validate_engine(version)
     cargo = tree / 'Cargo.toml'
@@ -454,9 +503,9 @@ def package(binary, destination, version, source, patch_hash, *,
     return codecs
 
 
-def build_candidate(tag, state, *, force=False, engine=None):
+def build_candidate(tag, state, *, force=False, engine=None, allow_stock=False):
     stable_tag(tag)
-    engine = engine or source_engine()
+    engine = engine or default_build_engine(state)
     validate_engine(engine)
     patch = LOCAL / 'feature.patch'
     if not patch.exists():
@@ -481,6 +530,7 @@ def build_candidate(tag, state, *, force=False, engine=None):
         raise RuntimeError('Refusing an automatic downgrade')
     if not force and installed.get('engine') and validate_engine(engine) < validate_engine(installed['engine']):
         raise RuntimeError('Refusing an automatic Chromium downgrade')
+    assert_h264_preserved(state, engine=engine, allow_stock=allow_stock)
     build_root = LOCAL / 'builds' / f'{key}-{time.time_ns()}'
     tree = build_root / 'source'
     build_root.mkdir(parents=True)
@@ -524,6 +574,7 @@ def build_candidate(tag, state, *, force=False, engine=None):
                            output=child_log, timeout=900)
             candidate = build_root / 'Herdr Browser.app'
             codecs = package(ROOT / 'target/release/herdr-app', candidate, tag[1:], tree, patch_hash)
+            assert_h264_preserved(state, engine=engine, codecs=codecs, allow_stock=allow_stock)
         state.update(status='staged', pending={'bundle': str(candidate), 'tag': tag,
                      'commit': commit, 'patch': patch_hash, 'engine': engine, 'codecs': codecs, 'built': stamp()}, failed_key=None, error=None)
     except Exception as error:
@@ -582,34 +633,80 @@ def verify_candidate_signature(candidate, *, app=APP):
     run(cmd)
 
 
-def install_pending(state):
+def sync_dotfiles(dotfiles=None, *, app_home=None):
+    """Best-effort fast-forward pull of ~/dotfiles and reapply Herdr Browser settings."""
+    root = Path(dotfiles) if dotfiles is not None else Path.home() / 'dotfiles'
+    setup = root / 'scripts/herdr-browser-setup.py'
+    if not setup.is_file():
+        return False
+    if (root / '.git').exists():
+        try:
+            pull = subprocess.run(
+                ['git', '-C', str(root), 'pull', '--ff-only'],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            if pull.returncode != 0:
+                detail = (pull.stderr or pull.stdout or '').strip()
+                print(f'herdr-browser-update: dotfiles pull skipped: {detail}', file=sys.stderr)
+        except Exception as error:
+            print(f'herdr-browser-update: dotfiles pull skipped: {error}', file=sys.stderr)
+    cmd = [sys.executable, str(setup), '--apply']
+    target_home = app_home if app_home is not None else (
+        APP_HOME if APP_HOME != Path.home() / '.config/herdr-app-browser' else None
+    )
+    if target_home is not None:
+        cmd += ['--home', str(target_home)]
+    try:
+        applied = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
+        if applied.returncode != 0:
+            detail = (applied.stderr or applied.stdout or '').strip()
+            print(f'herdr-browser-update: dotfiles setup failed: {detail}', file=sys.stderr)
+            return False
+        for line in (applied.stdout or '').splitlines():
+            if line.startswith('Applied: '):
+                print(line)
+        return True
+    except Exception as error:
+        print(f'herdr-browser-update: dotfiles setup failed: {error}', file=sys.stderr)
+        return False
+
+
+def install_pending(state, *, allow_stock=False, sync_dotfiles_enabled=True):
     pending = state.get('pending')
     if not pending:
-        return
+        return False
     candidate = Path(pending['bundle'])
     verify_candidate_signature(candidate)
+    if isinstance(pending.get('codecs'), dict):
+        assert_h264_preserved(state, engine=pending.get('engine'), codecs=pending['codecs'], allow_stock=allow_stock)
     migrate_config()
     if not promote(candidate, APP):
         state['status'] = 'staged'
         print('Validated update is staged; the working app stays in place until it closes.')
         write_json(LOCAL / 'state.json', state)
-        return
+        return False
     state['previous'] = state.get('installed')
     state['installed'] = pending
     state['pending'] = None
     state['status'] = 'installed'
     write_json(LOCAL / 'state.json', state)
     write_launchers()
+    if sync_dotfiles_enabled:
+        sync_dotfiles()
     print(f'Installed Herdr Browser {pending["tag"]}')
+    return True
 
 
-def restart_and_install(state, *, app=APP, launcher=None, running=app_running, timeout=15):
+def restart_and_install(state, *, app=APP, launcher=None, running=app_running, timeout=15,
+                        allow_stock=False, sync_dotfiles_enabled=True):
     pending = state.get('pending')
     if not pending:
         print('No staged update to apply.')
         return False
     candidate = Path(pending['bundle'])
     verify_candidate_signature(candidate, app=app)
+    if isinstance(pending.get('codecs'), dict):
+        assert_h264_preserved(state, engine=pending.get('engine'), codecs=pending['codecs'], allow_stock=allow_stock)
     launcher_path = Path(launcher or Path.home() / '.local/bin/herdr-browser')
     was_running = running(app)
     if was_running:
@@ -620,7 +717,12 @@ def restart_and_install(state, *, app=APP, launcher=None, running=app_running, t
             if time.monotonic() >= deadline:
                 raise RuntimeError('Herdr Browser did not exit in time; quit it manually and run herdr-browser-update install.')
             time.sleep(.1)
-    install_pending(state)
+    install_kwargs = {}
+    if allow_stock:
+        install_kwargs['allow_stock'] = True
+    if not sync_dotfiles_enabled:
+        install_kwargs['sync_dotfiles_enabled'] = False
+    install_pending(state, **install_kwargs)
     if was_running:
         env = {k: v for k, v in os.environ.items() if k not in ('NO_COLOR', 'FORCE_COLOR')}
         run(['/usr/bin/open', app], env=env)
@@ -787,6 +889,10 @@ def main():
     parser.add_argument('--base')
     parser.add_argument('--engine', help='Pinned stable CEF crate version for a manual build')
     parser.add_argument('--force', action='store_true')
+    parser.add_argument('--allow-stock', action='store_true',
+                        help='Allow replacing an installed H.264/AAC build with stock CEF')
+    parser.add_argument('--no-dotfiles', action='store_true',
+                        help='Skip pulling ~/dotfiles and running herdr-browser-setup.py on install/restart')
     parser.add_argument('--notify-only', action='store_true',
                         help='Check feeds and install already-staged builds without unattended cargo builds')
     args = parser.parse_args()
@@ -818,12 +924,19 @@ def main():
             APP.rename(spare); previous.rename(APP); spare.rename(previous)
             state['installed'], state['previous'] = state.get('previous'), state.get('installed')
             state['status'] = 'rolled_back'; write_json(LOCAL / 'state.json', state)
-        elif args.command == 'install': install_pending(state); write_launchers()
-        elif args.command == 'restart': restart_and_install(state)
+        elif args.command == 'install':
+            promoted = install_pending(state, allow_stock=args.allow_stock, sync_dotfiles_enabled=not args.no_dotfiles)
+            if not promoted and not args.no_dotfiles:
+                sync_dotfiles()
+            write_launchers()
+        elif args.command == 'restart':
+            applied = restart_and_install(state, allow_stock=args.allow_stock, sync_dotfiles_enabled=not args.no_dotfiles)
+            if not applied and not args.no_dotfiles:
+                sync_dotfiles()
         else:
-            install_pending(state)
+            install_pending(state, allow_stock=args.allow_stock, sync_dotfiles_enabled=not args.no_dotfiles)
             tag = args.tag or latest_release(state, force=args.force)
-            engine = args.engine or (latest_engine(state, force=args.force) if args.command == 'check' else source_engine())
+            engine = args.engine or (latest_engine(state, force=args.force) if args.command == 'check' else default_build_engine(state))
             if not tag and state.get('installed', {}).get('engine') != engine:
                 tag = state.get('installed', {}).get('tag')
             if args.notify_only:
@@ -837,8 +950,8 @@ def main():
                 write_json(LOCAL / 'state.json', state)
                 return 0
             write_json(LOCAL / 'state.json', state)
-            if tag: build_candidate(tag, state, force=args.force, engine=engine)
-            if args.command == 'check': install_pending(state)
+            if tag: build_candidate(tag, state, force=args.force, engine=engine, allow_stock=args.allow_stock)
+            if args.command == 'check': install_pending(state, allow_stock=args.allow_stock, sync_dotfiles_enabled=not args.no_dotfiles)
     return 0
 
 
